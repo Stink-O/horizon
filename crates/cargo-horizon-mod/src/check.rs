@@ -203,6 +203,7 @@ fn play(path: &Path, report: &mut Report) -> Result<(), String> {
             view_hit: None,
             carried: true,
             flying: false,
+            shiftable: true,
         });
         mods.tick(t);
         for _ in 0..FRAMES_PER_TICK {
@@ -231,6 +232,7 @@ fn play(path: &Path, report: &mut Report) -> Result<(), String> {
             }
             Output::Push { velocity } => format!("player pushed: {velocity:?}"),
             Output::Carry { delta, turn } => format!("player carried: {delta:?}, turned {turn}"),
+            Output::Shift { delta } => format!("player shifted: {delta:?}"),
             Output::Edit { .. } => "block edit".to_owned(),
             Output::Surface { .. } => "surface heights asked".to_owned(),
             Output::Columns { .. } => "columns read".to_owned(),
