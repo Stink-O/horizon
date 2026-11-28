@@ -169,7 +169,10 @@ fn atlas_sprites(root: &Path, packed: &[PackedImage]) -> Vec<PackedImage> {
         // looked up by their texture paths here.
         let item_models = atlas == "minecraft:blocks" || atlas == "minecraft:items";
         for (id, origin) in atlas_sources::list(&sources, &textures) {
-            if !item_models && matches!(origin, SpriteOrigin::File(_)) {
+            // (a content mod's GUI sprites, `assets/<mod>/textures/gui/sprites/...`, are never in the walked
+            // directories: they are packed here as `<mod>:...`, the name `ui.paint`'s `image` takes)
+            let vanilla = id.split_once(':').is_none_or(|(namespace, _)| namespace == "minecraft");
+            if !item_models && vanilla && matches!(origin, SpriteOrigin::File(_)) {
                 continue;
             }
             let name = id.strip_prefix("minecraft:").unwrap_or(&id).to_owned();
