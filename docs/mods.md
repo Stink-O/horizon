@@ -115,6 +115,43 @@ unchanged. The game decides when a mod's item use, screen and commands apply
 (the use goes to the mod that claimed the item; a screen opens only over
 gameplay; commands need a world this game runs).
 
+#### A mod's screen, drawn (API 14)
+
+`ui.paint(shapes)` and `ui.overlay(shapes)` take one ordered list: the old draws (`basic`: fills, quads, sprites,
+items, text) mixed with the richer shapes, drawn in the order given, in GUI pixels from the GUI's centre, fractions
+honoured. The richer shapes are worked out in screen pixels and drawn as triangles into the GUI's own vertex stream
+(the same buffer, pipeline and draw call as the rest of the GUI: a list of a few hundred costs one upload and no
+extra pass). Their edges are anti-aliased by a ramp one pixel long in the row or column the edge crosses most, from
+full colour half of it inside the edge to nothing half of it outside, so they come out the same at every GUI scale:
+
+- `sector`: arcs are split finely enough that no chord strays a sixth of a pixel from the circle, and set out so the
+  sector keeps its area. The fill runs from the inner colour at the inner radius to the outer colour at the outer one.
+  Where two filled sectors in one list share an edge (one's inner radius another's outer about the same centre, or
+  one's start bearing another's end), both reach a ramp past it, so they close up with nothing of what is under them
+  showing through the seam (the later one is on top along it). The outline is centred on the sector's edges (both
+  circles of a whole ring); a dashed outline fits a whole number of dashes round, so all of them are alike.
+- `line`: round joins (a mitre for a gentle turn, where it stands under a tenth of a pixel proud of the round one) and
+  round ends. A dash's length is what is seen, its round ends inside it (a dash shorter than the width is a dot); a
+  closed line fits a whole number of dashes round. A translucent line is not darker at its joins.
+- A band or line thinner than a pixel is drawn a pixel wide at the strength its width gives: a line a quarter of a GUI
+  pixel wide at scale 4 is one even screen pixel at every angle.
+- `fan`: the centre colour runs to the rim colour; the rim is anti-aliased. `rounded`: the radius is clamped to half
+  the shorter side (a pill); the outline is centred on the edge.
+- `image`: a sprite of the GUI atlas scaled to cover the rectangle and cropped about its middle, clipped to the
+  rounded corners with an anti-aliased edge, tinted; the tint's alpha fades it. Names as `sprite` takes them: the
+  game's GUI sprites by their path under `gui/sprites/` (`hud/heart/full`), a content mod's own pictures by its
+  namespace: `assets/<mod>/textures/gui/sprites/<path>.png` is `<mod>:<path>`, and an item texture
+  `assets/<mod>/textures/item/<path>.png` is `<mod>:item/<path>`. A name the atlas lacks draws nothing.
+- `label`: the game's font, each font pixel `size` GUI pixels rounded to a whole number of screen pixels (at least
+  one), set on the screen's pixel grid so it stays crisp; `text-width` answers for that size.
+
+`ui.backdrop(blur, dim)` blurs the world and HUD under the mod's screen with the game's own menu blur, its radius the
+player's Menu Background Blurriness times `blur` (a player who turned that blur off sees none), and darkens it by
+`dim`. The overlay is drawn with the HUD, after the boss bars and the game's extras: hidden with it (F1), and under
+any screen (blurred with the HUD beneath a screen that blurs). However big or finely cut a mod asks for them, one shape
+adds at most 262,144 vertices and one list about a million to a frame; what is past that is left out, and so are
+shapes with numbers that are not finite.
+
 ### A mod's post pass
 
 `render.set-post` takes a WGSL fragment shader with an `@fragment fn fs_main(in: StageIn) -> @location(0) vec4<f32>`.
