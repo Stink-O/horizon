@@ -11,6 +11,8 @@
 //! As in the game, only the land round the player and the chunks forceloaded a while (as they are generated) is loaded:
 //! a read of any other column answers nothing for it. Now and then the next strike is at a fresh spot far away, with
 //! the player near it or some hundreds of blocks off, so a strike's reads come back mostly unloaded at first.
+//! Between strikes the mod's screen is opened now and then (`/orbital wheel`; `SOAK_UI=0` leaves it shut), its scroll
+//! wheel turned and its frames painted, with the GUI's metrics and font given as the game gives them (API 14).
 //! Prints each hook's worst call; exits 1 if the mod stopped, or any call used over `SOAK_MAX` (percent, default 50)
 //! of its fuel.
 //! Copy the mod somewhere first: its `storage` is kept beside it.
@@ -375,6 +377,11 @@ struct Soak {
     max_pct: f64,
     over: Vec<String>,
     log: Vec<String>,
+    /// The mod's screen (capability `ui`, API 14): opened now and then between strikes, its scroll wheel turned, and
+    /// closed again, from a generator of its own so the strikes stay the same for a seed; the most shapes it drew.
+    ui_rng: Rng,
+    ui: bool,
+    shapes: usize,
 }
 
 const DESIGNATOR: &str = "orbital:laser_designator";
@@ -556,6 +563,23 @@ impl Soak {
             self.after("frame", 10_000_000);
         }
     }
+    /// The mod's screen opened (`/orbital wheel`), its wheel turned for a second or two and its frames painted, then
+    /// closed as Escape closes it.
+    fn wheel(&mut self) {
+        self.command("orbital wheel");
+        for _ in 0..20 + self.ui_rng.below(40) {
+            if self.ui_rng.below(5) == 0 {
+                let notches = [-1.0, 1.0, 2.0, -3.0][self.ui_rng.below(4) as usize];
+                self.mods.push_scroll("orbital", notches);
+            }
+            self.step();
+            let drawn = self.mods.screen("orbital").map_or(0, <[_]>::len);
+            let over: usize = self.mods.overlays().map(|(_, s)| s.len()).sum();
+            self.shapes = self.shapes.max(drawn + over);
+        }
+        self.mods.screen_closed("orbital");
+        self.step();
+    }
     fn command(&mut self, c: &str) {
         self.mods.command(c);
         self.after("command", 100_000_000);
@@ -667,7 +691,17 @@ fn main() {
         max_pct,
         over: Vec::new(),
         log: Vec::new(),
+        ui_rng: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1),
+        ui: std::env::var("SOAK_UI").map_or(true, |v| v != "0"),
+        shapes: 0,
     };
+    // (the GUI as at 2560 x 1440, scale 4, and the font's advances, as the game gives them for ui.metrics and
+    // ui.text-width)
+    s.mods.set_gui_metrics(640.0, 360.0, 4.0);
+    let font = s.mods.gui_font();
+    for c in ' '..='~' {
+        font.set(c, if "il.,:;'!|".contains(c) { 2.0 } else { 6.0 });
+    }
     let terrain = std::env::var("SOAK_TERRAIN").unwrap_or_else(|_| "on".into());
     for c in [
         &format!("orbital terrain {terrain}") as &str,
@@ -759,6 +793,9 @@ fn main() {
         }
         let gap = [0, 0, 1, 5, 40][s.rng.below(5) as usize];
         s.run(gap);
+        if s.ui && s.ui_rng.below(2) == 0 {
+            s.wheel();
+        }
         eprintln!(
             "{n:4}: {:>10} after {ticks:4} ticks, worst tick {:5.1}M frame {:4.1}M command {:5.1}M  edits {} runs {} reads {} cmds {} cols {} ({:.0} s)",
             s.log
@@ -777,8 +814,8 @@ fn main() {
         );
     }
     println!(
-        "{} strikes, {} stopped part way, {} ticks",
-        s.strikes, s.stops, s.tick
+        "{} strikes, {} stopped part way, {} ticks; the screen drew at most {} shapes",
+        s.strikes, s.stops, s.tick, s.shapes
     );
     let mut bad = s.stopped.is_some() || !s.over.is_empty();
     for o in s.over.iter().take(20) {

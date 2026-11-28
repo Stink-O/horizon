@@ -1304,15 +1304,26 @@ impl input::Host for State {
 }
 /// A mod's shapes made safe to keep: at most `UI_DRAWS`, texts clipped, at most `UI_POINTS` points a shape.
 fn tidy_shapes(mut shapes: Vec<Shape>) -> Vec<Shape> {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mut cut = shapes.len() > UI_DRAWS;
     shapes.truncate(UI_DRAWS);
     for s in &mut shapes {
         match s {
             Shape::Basic(Draw::Text((text, ..))) | Shape::Label((text, ..)) => {
                 *text = clip(std::mem::take(text));
             }
-            Shape::Line((points, ..)) | Shape::Fan((_, points, ..)) => points.truncate(UI_POINTS),
+            Shape::Line((points, ..)) | Shape::Fan((_, points, ..)) => {
+                cut |= points.len() > UI_POINTS;
+                points.truncate(UI_POINTS);
+            }
             _ => {}
         }
+    }
+    if cut && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!(
+            "a mod drew more than {UI_DRAWS} shapes or {UI_POINTS} points in one shape: the rest are left out \
+             (said once)"
+        );
     }
     shapes
 }
