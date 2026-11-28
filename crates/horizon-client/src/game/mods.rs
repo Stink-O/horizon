@@ -16,6 +16,8 @@ use horizon_client::{
 use std::{path::PathBuf, time::Duration};
 use winit::{event::MouseButton, keyboard::KeyCode};
 #[cfg(feature = "mods")]
+mod shapes;
+#[cfg(feature = "mods")]
 use {
     super::{ItemStack, Screen},
     horizon_client::{
@@ -27,7 +29,7 @@ use {
         text::{self, Text},
     },
     horizon_mods::{
-        Click, Clock, Draw, HeldItem, Hit, InputEvent, ItemUse, Mods, Output, Player, Snapshot,
+        Click, Clock, HeldItem, Hit, InputEvent, ItemUse, Mods, Output, Player, Snapshot,
         Status, Typed,
     },
     std::time::Instant,
@@ -55,6 +57,9 @@ pub(super) struct ModsState {
     /// The mod whose screen is open (`Screen::Mod`).
     #[cfg(feature = "mods")]
     pub(super) screen: Option<String>,
+    /// The font's printable ASCII and Latin-1 have been given to `ui.text-width`.
+    #[cfg(feature = "mods")]
+    font_filled: bool,
     /// The mod claiming the item in use (`Game.using`), for its `use-stop`.
     #[cfg(feature = "mods")]
     pub(super) using: Option<String>,
@@ -272,6 +277,8 @@ impl Game<'_> {
     pub(super) fn mod_screen_key(&mut self, _key: KeyCode, _text: Option<&str>) {}
     pub(super) fn mod_screen_type(&mut self, _text: &str) {}
     pub(super) fn draw_mod_screen(&self, _batch: &mut HudBatch) {}
+    pub(super) fn draw_mod_overlays(&self, _batch: &mut HudBatch) {}
+    pub(super) fn mod_screen_scroll(&mut self, _notches: f32) {}
 }
 
 #[cfg(feature = "mods")]
@@ -598,6 +605,7 @@ impl Game<'_> {
             self.mods_follow_dimension();
             let snapshot = self.mod_snapshot();
             self.mods.mods.set_snapshot(snapshot);
+            self.sync_mod_gui();
             let ticks = self.ticks;
             horizon_client::spans::time("tick_mods", || self.mods.mods.tick(ticks));
             self.show_mod_output();
@@ -687,6 +695,7 @@ impl Game<'_> {
             )
         });
         self.mods.mods.set_cursor(cursor);
+        self.sync_mod_gui();
         self.mods_follow_dimension();
         self.mods.mods.frame(elapsed.as_secs_f32());
         self.show_mod_output();
@@ -1018,60 +1027,70 @@ impl Game<'_> {
         }
     }
     pub(super) fn draw_mod_screen(&self, batch: &mut HudBatch) {
-        let Some(draws) = self
-            .mods
-            .screen
-            .as_deref()
-            .and_then(|id| self.mods.mods.screen(id))
-        else {
+        let Some(id) = self.mods.screen.as_deref() else {
             return;
         };
-        let (cx, cy) = (batch.width / 2.0, batch.height / 2.0);
-        let argb = |c: u32| {
-            let [a, r, g, b] = c.to_be_bytes();
-            rgba(r, g, b, a)
+        let Some(shapes) = self.mods.mods.screen(id) else {
+            return;
         };
-        let atlas = &self.gui.atlas;
-        for draw in draws {
-            match draw {
-                Draw::Fill((r, color)) => {
-                    batch.fill(atlas, cx + r.x, cy + r.y, r.w, r.h, argb(*color))
-                }
-                Draw::Quad((points, color)) if points.len() >= 4 => {
-                    let p = std::array::from_fn(|i| [cx + points[i].x, cy + points[i].y]);
-                    batch.quad(p, [atlas.white_uv(); 4], argb(*color));
-                }
-                Draw::Quad(_) => {}
-                Draw::Sprite((name, r, color)) => {
-                    batch.sprite_scaled(atlas, name, cx + r.x, cy + r.y, r.w, r.h, argb(*color));
-                }
-                Draw::Item((item, model, at, scale)) => {
-                    let mut stack = ItemStack::new(item, 1);
-                    if !model.is_empty() {
-                        let mut data = horizon_client::item_data::StackData::default();
-                        data.set_other(
-                            "minecraft:item_model",
-                            Some(horizon_world::nbt::Tag::String(model.as_str().into())),
-                        );
-                        stack.extra = Some(Box::new(data));
-                    }
-                    let start = batch.vertices.len();
-                    let (x, y) = (cx + at.x, cy + at.y);
-                    self.draw_item_model(batch, &stack, x, y);
-                    if (*scale - 1.0).abs() > 1e-3 {
-                        batch.scale_since(start, x, y, *scale, *scale);
-                    }
-                }
-                Draw::Text((text, at, color, centred)) => {
-                    let [_, r, g, b] = color.to_be_bytes();
-                    let x = if *centred {
-                        cx + at.x - (HudBatch::text_width(atlas, text) / 2.0).floor()
-                    } else {
-                        cx + at.x
-                    };
-                    batch.text(atlas, text, x, cy + at.y, rgba(r, g, b, 255), true);
-                }
+        // `ui.backdrop`: the world darkened under the screen (its blur comes with the menu blur's pass).
+        let (_blur, dim) = self.mods.mods.backdrop(id);
+        if dim > 0.0 {
+            let a = (dim * 255.0).round() as u8;
+            batch.fill(&self.gui.atlas, 0.0, 0.0, batch.width, batch.height, rgba(0, 0, 0, a));
+        }
+        self.draw_mod_shapes(batch, shapes);
+    }
+    /// The mods' overlays (`ui.overlay`), drawn with the HUD while playing.
+    pub(super) fn draw_mod_overlays(&self, batch: &mut HudBatch) {
+        for (_, shapes) in self.mods.mods.overlays() {
+            self.draw_mod_shapes(batch, shapes);
+        }
+    }
+    fn draw_mod_shapes(&self, batch: &mut HudBatch, shapes: &[horizon_mods::Shape]) {
+        let (cx, cy) = (batch.width / 2.0, batch.height / 2.0);
+        shapes::draw(batch, &self.gui.atlas, shapes, cx, cy, |batch, item, model, x, y, scale| {
+            let mut stack = ItemStack::new(item, 1);
+            if !model.is_empty() {
+                let mut data = horizon_client::item_data::StackData::default();
+                data.set_other(
+                    "minecraft:item_model",
+                    Some(horizon_world::nbt::Tag::String(model.into())),
+                );
+                stack.extra = Some(Box::new(data));
             }
+            let start = batch.vertices.len();
+            self.draw_item_model(batch, &stack, x, y);
+            if (scale - 1.0).abs() > 1e-3 {
+                batch.scale_since(start, x, y, scale, scale);
+            }
+        });
+    }
+    /// The scroll wheel on a mod's screen (`input.poll-scroll`), notches away from the player.
+    pub(super) fn mod_screen_scroll(&mut self, notches: f32) {
+        if let Some(id) = self.mods.screen.clone() {
+            self.mods.mods.push_scroll(&id, notches);
+        }
+    }
+    /// What `ui.metrics` and `ui.text-width` answer from: the GUI's size and scale, and the font's advances (the
+    /// printable ASCII and Latin-1 at once, any other character a mod measured after it asked).
+    fn sync_mod_gui(&mut self) {
+        let size = self
+            .renderer
+            .as_ref()
+            .map_or([1, 1], |r| [r.config.width, r.config.height]);
+        let b = HudBatch::new(size);
+        self.mods.mods.set_gui_metrics(b.width, b.height, b.scale);
+        let font = self.mods.mods.gui_font();
+        let atlas_font = &self.gui.atlas.font;
+        if !self.mods.font_filled {
+            self.mods.font_filled = true;
+            for c in (' '..='~').chain('\u{a0}'..='\u{ff}') {
+                font.set(c, atlas_font.glyph(c).advance);
+            }
+        }
+        for c in font.wanted() {
+            font.set(c, atlas_font.glyph(c).advance);
         }
     }
 

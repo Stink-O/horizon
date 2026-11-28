@@ -4936,6 +4936,8 @@ impl Game<'_> {
             // Hud: the action bar and titles draw over the hotbar (nextStratum).
             self.draw_boss_bars(&mut batch);
             self.draw_extras(&mut batch);
+            // `ui.overlay`: the mods' shapes over the HUD, under any screen; hidden with it (F1).
+            self.draw_mod_overlays(&mut batch);
         }
         if show_hud {
             // Hud.nextContextualInfoState: the jump bar, the experience bar or
@@ -11098,6 +11100,9 @@ impl ApplicationHandler for Game<'_> {
                     }
                     if self.screen == Screen::Chat && d != 0.0 {
                         self.chat_scroll(d);
+                    }
+                    if self.screen == Screen::Mod && d != 0.0 {
+                        self.mod_screen_scroll(d);
                     }
                     if self.screen == Screen::Options && d != 0.0 {
                         self.options_scroll(d);

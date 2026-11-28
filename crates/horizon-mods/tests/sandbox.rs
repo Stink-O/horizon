@@ -5,6 +5,7 @@ use horizon_mods::{
     Corner, FLYING_SPEED_MAX, Heightmap, Mods, Output, POST_DATA_WORDS, Package, Player, Snapshot,
     Sprite, SpriteFace, Status, SurfaceHeights, Tint, Typed, manifest::componentize,
 };
+use horizon_mods::{Align, Draw, Shape, label_size};
 use std::{
     path::{Path, PathBuf},
     process::Command,
@@ -195,6 +196,91 @@ fn typing_reaches_only_an_open_screen() {
     mods.push_typed(id, Typed::Text("3".into()));
     mods.screen_closed(id);
     assert_eq!(typed(&mut mods).as_deref(), Some(""));
+}
+
+#[test]
+fn paint_opens_a_screen_of_shapes_with_a_backdrop() {
+    let mut mods = load("horizon_mods_test_guest.hmod");
+    let id = "test_guest";
+    mods.drain();
+    mods.command("paint");
+    assert!(mods.drain().contains(&Output::Screen { id: id.into(), open: true }));
+    let shapes = mods.screen(id).expect("open");
+    assert_eq!(shapes.len(), 7);
+    assert!(matches!(shapes[0], Shape::Basic(Draw::Fill(_))));
+    assert!(matches!(&shapes[2], Shape::Line((points, _, true)) if points.len() == 3 && points[1].y == 3.25));
+    assert!(matches!(&shapes[6], Shape::Label((text, _, style)) if text == "Uplink" && style.align == Align::Center));
+    assert_eq!(mods.backdrop(id), (0.5, 0.25));
+    // `show` is kept as basic shapes, and the backdrop stays; closing clears it.
+    mods.command("screen");
+    assert_eq!(mods.screen(id).map(<[Shape]>::len), Some(0));
+    assert_eq!(mods.backdrop(id), (0.5, 0.25));
+    mods.screen_closed(id);
+    assert_eq!(mods.backdrop(id), (0.0, 0.0));
+}
+
+#[test]
+fn an_overlay_is_kept_until_replaced() {
+    let mut mods = load("horizon_mods_test_guest.hmod");
+    assert_eq!(mods.overlays().count(), 0);
+    mods.command("overlay");
+    let overlays: Vec<_> = mods.overlays().map(|(id, s)| (id.to_string(), s.len())).collect();
+    assert_eq!(overlays, [("test_guest".to_string(), 2)]);
+    // No screen opens for it.
+    assert!(!mods.drain().iter().any(|o| matches!(o, Output::Screen { .. })));
+    mods.command("overlay off");
+    assert_eq!(mods.overlays().count(), 0);
+}
+
+#[test]
+fn scrolling_reaches_only_an_open_screen() {
+    let mut mods = load("horizon_mods_test_guest.hmod");
+    let id = "test_guest";
+    let scroll = |mods: &mut Mods| {
+        mods.drain();
+        mods.command("scroll");
+        mods.drain().into_iter().find_map(|o| match o {
+            Output::Chat { text, .. } => Some(text),
+            _ => None,
+        })
+    };
+    mods.push_scroll(id, 1.0);
+    assert_eq!(scroll(&mut mods).as_deref(), Some("0"));
+    mods.command("screen");
+    mods.push_scroll(id, 1.0);
+    mods.push_scroll(id, 0.5);
+    mods.push_scroll(id, f32::NAN);
+    assert_eq!(scroll(&mut mods).as_deref(), Some("1.5"));
+    assert_eq!(scroll(&mut mods).as_deref(), Some("0"));
+    mods.push_scroll(id, -2.0);
+    mods.screen_closed(id);
+    assert_eq!(scroll(&mut mods).as_deref(), Some("0"));
+}
+
+#[test]
+fn text_width_answers_for_the_size_drawn() {
+    let mut mods = load("horizon_mods_test_guest.hmod");
+    let measure = |mods: &mut Mods, args: &str| {
+        mods.drain();
+        mods.command(&format!("measure {args}"));
+        mods.drain().into_iter().find_map(|o| match o {
+            Output::Chat { text, .. } => Some(text),
+            _ => None,
+        })
+    };
+    let font = mods.gui_font();
+    font.set('a', 6.0);
+    font.set('i', 2.0);
+    mods.set_gui_metrics(640.0, 360.0, 3.0);
+    // 1.5 GUI pixels a font pixel at scale 3 is 4.5 screen pixels: drawn at 5, 5/3 GUI pixels.
+    assert_eq!(measure(&mut mods, "1.5 aai").as_deref(), Some(&*format!("{} 640 360 3", 14.0f32 * (5.0f32 / 3.0))));
+    assert_eq!(measure(&mut mods, "1 §lai").as_deref(), Some("10 640 360 3"));
+    // Never under a screen pixel a font pixel.
+    assert_eq!(measure(&mut mods, "0.01 i").as_deref(), Some(&*format!("{} 640 360 3", 2.0f32 * (1.0f32 / 3.0))));
+    // A character the game has not given counts as a guess, and is asked for.
+    assert_eq!(measure(&mut mods, "1 z").as_deref(), Some("6 640 360 3"));
+    assert_eq!(font.wanted(), ['z']);
+    assert_eq!(label_size(2.2, 2.0), 2.0);
 }
 
 #[test]

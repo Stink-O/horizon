@@ -183,6 +183,7 @@ A key pressed on the mod's screen (capability `ui`), held keys repeating. Escape
 | `held` | `func() -> option<held-item>` | The stack in the main hand, as of this tick. |
 | `poll` | `func() -> list<event>` | The events since the last call, oldest first (at most 256 are kept). |
 | `poll-typed` | `func() -> list<typed>` | What was typed on the mod's screen since the last call, oldest first (at most 256 are kept; what is left when the screen closes is dropped). A mod with a text field calls it with `poll`, each tick. |
+| `poll-scroll` | `func() -> f32` | The scroll wheel's turns on the mod's screen since the last call, in notches, positive away from the player (as `poll-typed`, a mod with a scrolling screen calls it each tick or frame; what is left when the screen closes is dropped) (API 14). |
 
 ## `ui`
 
@@ -216,11 +217,84 @@ Capability `ui`: one screen the mod owns. The mod hands the game what to draw; t
 | `item` | `tuple<string, string, point, f32>` | An item, drawn as the hotbar draws it, at 16 x 16 times `scale`. The second string is an item model id to use instead (or empty). |
 | `text` | `tuple<string, point, u32, bool>` | Text with a shadow, 0xRRGGBB; centred on `x` when the bool is set. |
 
+### record `stroke`
+
+A line's look: width in GUI pixels, colour 0xAARRGGBB, and its dashes (lengths in GUI pixels along the line of what is drawn and what is left out; 0 and 0 for a solid line) (API 14).
+
+| Field | Type | |
+| --- | --- | --- |
+| `width` | `f32` |  |
+| `color` | `u32` |  |
+| `dash-on` | `f32` |  |
+| `dash-off` | `f32` |  |
+
+### record `sector`
+
+Part of a ring: its centre, inner and outer radius, and the bearings it runs between, in radians, clockwise on screen from the +x axis. A whole ring when `end - start` is 2 pi or more; a disc (or pie slice) when `inner` is 0 (API 14).
+
+| Field | Type | |
+| --- | --- | --- |
+| `center` | `point` |  |
+| `inner` | `f32` |  |
+| `outer` | `f32` |  |
+| `start` | `f32` |  |
+| `end` | `f32` |  |
+
+### enum `align`
+
+Where a label's anchor sits along its line (API 14).
+
+| Case | |
+| --- | --- |
+| `left` |  |
+| `center` |  |
+| `right` |  |
+
+### record `label-style`
+
+How a label is set: `size` is the height of the font's pixel in GUI pixels (1 is the game's own text size; the game draws it at the nearest whole number of screen pixels, never below one), colour 0xAARRGGBB, where the anchor point sits along the line, and whether it has the game's drop shadow (API 14).
+
+| Field | Type | |
+| --- | --- | --- |
+| `size` | `f32` |  |
+| `color` | `u32` |  |
+| `align` | `align` |  |
+| `shadow` | `bool` |  |
+
+### variant `shape`
+
+What `paint` and `overlay` draw: the old shapes and richer ones, in one ordered list (API 14). (`draw` itself never changes: a component's variants must match the game's case for case.)
+
+| Case | Payload | |
+| --- | --- | --- |
+| `basic` | `draw` | One of the old shapes, unchanged, so one ordered list can mix old and new. |
+| `sector` | `tuple<sector, u32, u32, option<stroke>>` | A ring sector filled with a colour that runs from `inner-color` at the inner radius to `outer-color` at the outer one (the same colour twice for a flat fill; 0 for no fill), with an optional outline. Edges are anti-aliased. |
+| `line` | `tuple<list<point>, stroke, bool>` | A line through the points, anti-aliased, with round joins and ends; closed back to the first when the bool is set. |
+| `fan` | `tuple<point, list<point>, u32, u32>` | A filled shape given by a centre and the points round its rim in order (any shape whose rim is seen whole from the centre: a disc, a star, a ragged crater): `center-color` at the centre running to `rim-color` at the rim, the rim's edge anti-aliased. |
+| `rounded` | `tuple<rect, f32, u32, option<stroke>>` | A rectangle with rounded corners (radius in GUI pixels; half the shorter side or more makes its ends round), filled 0xAARRGGBB, with an optional outline. Anti-aliased. |
+| `image` | `tuple<string, rect, u32, f32>` | A texture (as `sprite` names one) scaled to cover the rectangle keeping its shape (cropped, not stretched), tinted 0xAARRGGBB (its alpha fades it), clipped to rounded corners of that radius. |
+| `label` | `tuple<string, point, label-style>` | Text in the game's font at a size, colour and alignment; `point` is the anchor on the text's top edge. |
+
+### record `gui-metrics`
+
+The GUI's width and height in GUI pixels, and how many screen pixels a GUI pixel is (API 14).
+
+| Field | Type | |
+| --- | --- | --- |
+| `width` | `f32` |  |
+| `height` | `f32` |  |
+| `scale` | `f32` |  |
+
 | Function | Signature | What it does |
 | --- | --- | --- |
 | `show` | `func(draws: list<draw>)` | Opens the mod's screen (or redraws it): coordinates are GUI pixels from the screen's centre, drawn in order. |
 | `close` | `func()` | Closes the mod's screen, if it is open (the player's Escape closes it too). |
 | `cursor` | `func() -> option<point>` | The cursor in GUI pixels from the centre while the screen is open. |
+| `paint` | `func(shapes: list<shape>)` | As `show` (opens the mod's screen, or redraws it), with the richer shapes (API 14). |
+| `backdrop` | `func(blur: f32, dim: f32)` | What the mod's screen is drawn over: the world blurred (0 none to 1, the game's own menu blur at full strength) and darkened (0 none to 1 black). Stays until changed; the screen closing clears it (API 14). |
+| `overlay` | `func(shapes: list<shape>)` | Shapes drawn over the game while playing, under any open screen, without taking the mouse: replaces the overlay; an empty list removes it. Coordinates as `show`'s. Not drawn while the HUD is hidden (F1) (API 14). |
+| `text-width` | `func(text: string, size: f32) -> f32` | The width in GUI pixels a `label` of this text takes at this size (API 14). |
+| `metrics` | `func() -> gui-metrics` | The GUI's size and scale (API 14). |
 
 ## `atlas`
 

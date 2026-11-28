@@ -22,7 +22,7 @@ pub use bindings::horizon::mods::{
     game::{Clock, Player},
     hud::{Corner, Line},
     input::{Click, Event as InputEvent, HeldItem, ItemUse, Typed},
-    ui::{Draw, Point, Rect},
+    ui::{Align, Draw, GuiMetrics, LabelStyle, Point, Rect, Sector, Shape, Stroke},
     world::{BlockEdit, BlockRun, ColumnBlocks, Heightmap, Hit, SurfaceHeights},
 };
 use bindings::{
@@ -63,8 +63,10 @@ const EVENTS_KEPT: usize = 256;
 /// Items one mod may claim, keys it may register.
 const CLAIMS: usize = 64;
 const KEYS: usize = 32;
-/// Draw operations in a mod's screen.
+/// Draw operations in a mod's screen, and in its overlay.
 const UI_DRAWS: usize = 4096;
+/// Points one `line` or `fan` shape may have (the rest are left out).
+pub const UI_POINTS: usize = 4096;
 /// Commands one call may queue (`world.run-commands`), sounds per call.
 const COMMANDS_PER_CALL: usize = 8192;
 const SOUNDS_PER_CALL: usize = 64;
@@ -297,8 +299,18 @@ struct State {
     typed: Vec<Typed>,
     /// Capability `ui`: what the open screen draws (None: closed), and the
     /// cursor while it is open.
-    screen: Option<Vec<Draw>>,
+    screen: Option<Vec<Shape>>,
     cursor: Option<Point>,
+    /// `ui.backdrop`: blur and dim under the open screen (0, 0: none; cleared as the screen closes).
+    backdrop: (f32, f32),
+    /// `ui.overlay`: drawn over the game while playing (empty: none).
+    overlay: Vec<Shape>,
+    /// `input.poll-scroll`: notches turned on its open screen since the last call.
+    scroll: f32,
+    /// `ui.metrics`: the GUI's size and scale, as of this call.
+    gui: GuiMetrics,
+    /// `ui.text-width`: the game font's advances.
+    font: Option<Arc<GuiFont>>,
     /// Capability `render`.
     post_source: Option<(Arc<str>, u64)>,
     post_params: Option<[f32; POST_PARAMS]>,
@@ -345,6 +357,93 @@ pub struct Mods {
     cursor: Option<(f32, f32)>,
     /// Where the game's block textures are (capability `atlas`).
     atlas: Option<Arc<dyn AtlasLookup>>,
+    /// The GUI's size and scale (`ui.metrics`), as the game last gave them.
+    gui: GuiMetrics,
+    /// The game font's advances (`ui.text-width`).
+    font: Option<Arc<GuiFont>>,
+}
+
+impl Default for GuiMetrics {
+    fn default() -> Self {
+        GuiMetrics { width: 0.0, height: 0.0, scale: 1.0 }
+    }
+}
+
+/// The game font's advances, for `ui.text-width` (capability `ui`): the game fills it with [`GuiFont::set`] and
+/// answers the characters a mod asked about that it did not have ([`GuiFont::wanted`]) after the call; until then
+/// such a character counts as `GuiFont::GUESS` GUI pixels.
+#[derive(Default)]
+pub struct GuiFont {
+    advances: std::sync::Mutex<std::collections::HashMap<char, f32>>,
+    wanted: std::sync::Mutex<Vec<char>>,
+}
+impl GuiFont {
+    /// The advance of a character the game has not given yet.
+    pub const GUESS: f32 = 6.0;
+    /// Character `c` advances `advance` GUI pixels at the game's own text size.
+    pub fn set(&self, c: char, advance: f32) {
+        if let Ok(mut a) = self.advances.lock() {
+            a.insert(c, advance);
+        }
+    }
+    /// Forgets every advance (the font changed); the game gives them again.
+    pub fn clear(&self) {
+        if let Ok(mut a) = self.advances.lock() {
+            a.clear();
+        }
+    }
+    /// The characters asked about that had no advance, since the last call.
+    pub fn wanted(&self) -> Vec<char> {
+        self.wanted.lock().map(|mut w| std::mem::take(&mut *w)).unwrap_or_default()
+    }
+    /// The width of `text` at the game's own text size, as the font measures it (its advances summed and rounded up;
+    /// `§` and the code after it take no room, bold adds a pixel a character).
+    pub fn width(&self, text: &str) -> f32 {
+        let Ok(advances) = self.advances.lock() else {
+            return 0.0;
+        };
+        let mut wanted = Vec::new();
+        let (mut sum, mut bold, mut chars) = (0.0f32, false, text.chars());
+        while let Some(c) = chars.next() {
+            if c == '§' {
+                match chars.next().map(|c| c.to_ascii_lowercase()) {
+                    Some('l') => bold = true,
+                    Some('0'..='9' | 'a'..='f' | 'r') => bold = false,
+                    _ => {}
+                }
+                continue;
+            }
+            let a = match advances.get(&c) {
+                Some(a) => *a,
+                None => {
+                    if wanted.len() < 64 && !wanted.contains(&c) {
+                        wanted.push(c);
+                    }
+                    Self::GUESS
+                }
+            };
+            sum += a + if bold { 1.0 } else { 0.0 };
+        }
+        drop(advances);
+        if !wanted.is_empty()
+            && let Ok(mut w) = self.wanted.lock()
+        {
+            for c in wanted {
+                if w.len() < 1024 && !w.contains(&c) {
+                    w.push(c);
+                }
+            }
+        }
+        sum.ceil()
+    }
+}
+
+/// The size a `label` is drawn at: `size` GUI pixels a font pixel snapped to a whole number of screen pixels (never
+/// below one) at GUI scale `scale`, back in GUI pixels.
+pub fn label_size(size: f32, scale: f32) -> f32 {
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let size = if size.is_finite() { size } else { 1.0 };
+    (size * scale).round().max(1.0) / scale
 }
 
 impl Mods {
@@ -461,6 +560,7 @@ impl Mods {
             .collect();
         let snapshot = self.snapshot.clone();
         let atlas = self.atlas.clone();
+        let (gui, font) = (self.gui, self.font.clone());
         let (engine, linker) = self.engine()?;
         let component =
             Component::new(engine, wasm).map_err(|e| format!("not a component: {e}"))?;
@@ -493,6 +593,11 @@ impl Mods {
             typed: Vec::new(),
             screen: None,
             cursor: None,
+            backdrop: (0.0, 0.0),
+            overlay: Vec::new(),
+            scroll: 0.0,
+            gui,
+            font,
             post_source: None,
             post_params: None,
             post_data: None,
@@ -593,6 +698,8 @@ impl Mods {
         let run = entry.run.as_mut()?;
         run.store.data_mut().snapshot = self.snapshot.clone();
         run.store.data_mut().atlas.clone_from(&self.atlas);
+        run.store.data_mut().gui = self.gui;
+        run.store.data_mut().font.clone_from(&self.font);
         run.store.data_mut().storage_budget = STORAGE_WRITE_BUDGET;
         let screen_open = run.store.data().screen.is_some();
         run.store.data_mut().cursor = self
@@ -855,16 +962,49 @@ impl Mods {
             }
         }
     }
-    /// What mod `id`'s screen draws, while it is open.
-    pub fn screen(&self, id: &str) -> Option<&[Draw]> {
+    /// What mod `id`'s screen draws, while it is open (`ui.show`'s draws as `Shape::Basic`).
+    pub fn screen(&self, id: &str) -> Option<&[Shape]> {
         self.running(id)?.store.data().screen.as_deref()
+    }
+    /// What mod `id`'s screen is drawn over (`ui.backdrop`): blur and dim, 0 to 1 each (0, 0 while closed).
+    pub fn backdrop(&self, id: &str) -> (f32, f32) {
+        self.running(id).map_or((0.0, 0.0), |r| r.store.data().backdrop)
+    }
+    /// The running mods' overlays (`ui.overlay`), in load order, each with the mod's id.
+    pub fn overlays(&self) -> impl Iterator<Item = (&str, &[Shape])> {
+        self.entries.iter().filter_map(|e| {
+            let s = e.run.as_ref()?.store.data();
+            (!s.overlay.is_empty()).then(|| (s.id.as_str(), s.overlay.as_slice()))
+        })
+    }
+    /// The GUI's size in GUI pixels and its scale (screen pixels a GUI pixel), for `ui.metrics` from the next call.
+    pub fn set_gui_metrics(&mut self, width: f32, height: f32, scale: f32) {
+        self.gui = GuiMetrics { width, height, scale };
+    }
+    /// The game font's advances that `ui.text-width` measures with, for the game to fill (made on first call).
+    pub fn gui_font(&mut self) -> Arc<GuiFont> {
+        self.font.get_or_insert_with(Default::default).clone()
+    }
+    /// The scroll wheel turned `notches` on mod `id`'s open screen (positive away from the player), for its next
+    /// `poll-scroll`.
+    pub fn push_scroll(&mut self, id: &str, notches: f32) {
+        if let Some(run) = self.running_mut(id)
+            && run.store.data().screen.is_some()
+            && notches.is_finite()
+        {
+            let s = &mut run.store.data_mut().scroll;
+            *s = (*s + notches).clamp(-1.0e6, 1.0e6);
+        }
     }
     /// The player closed mod `id`'s screen.
     pub fn screen_closed(&mut self, id: &str) {
         if let Some(run) = self.running_mut(id)
             && run.store.data_mut().screen.take().is_some()
         {
-            run.store.data_mut().typed.clear();
+            let s = run.store.data_mut();
+            s.typed.clear();
+            s.scroll = 0.0;
+            s.backdrop = (0.0, 0.0);
             self.push_event(id, InputEvent::ScreenClosed);
         }
     }
@@ -1158,29 +1298,67 @@ impl input::Host for State {
     fn poll_typed(&mut self) -> Vec<Typed> {
         std::mem::take(&mut self.typed)
     }
+    fn poll_scroll(&mut self) -> f32 {
+        std::mem::take(&mut self.scroll)
+    }
 }
-impl ui::Host for State {
-    fn show(&mut self, mut draws: Vec<Draw>) {
-        draws.truncate(UI_DRAWS);
-        for d in &mut draws {
-            if let Draw::Text((text, ..)) = d {
+/// A mod's shapes made safe to keep: at most `UI_DRAWS`, texts clipped, at most `UI_POINTS` points a shape.
+fn tidy_shapes(mut shapes: Vec<Shape>) -> Vec<Shape> {
+    shapes.truncate(UI_DRAWS);
+    for s in &mut shapes {
+        match s {
+            Shape::Basic(Draw::Text((text, ..))) | Shape::Label((text, ..)) => {
                 *text = clip(std::mem::take(text));
             }
+            Shape::Line((points, ..)) | Shape::Fan((_, points, ..)) => points.truncate(UI_POINTS),
+            _ => {}
         }
-        if self.screen.replace(draws).is_none() {
+    }
+    shapes
+}
+impl State {
+    fn open_screen(&mut self, shapes: Vec<Shape>) {
+        if self.screen.replace(tidy_shapes(shapes)).is_none() {
             let id = self.id.clone();
             self.out.push(Output::Screen { id, open: true });
         }
     }
+}
+impl ui::Host for State {
+    fn show(&mut self, draws: Vec<Draw>) {
+        let mut draws = draws;
+        draws.truncate(UI_DRAWS);
+        self.open_screen(draws.into_iter().map(Shape::Basic).collect());
+    }
+    fn paint(&mut self, shapes: Vec<Shape>) {
+        self.open_screen(shapes);
+    }
     fn close(&mut self) {
         if self.screen.take().is_some() {
             self.typed.clear();
+            self.scroll = 0.0;
+            self.backdrop = (0.0, 0.0);
             let id = self.id.clone();
             self.out.push(Output::Screen { id, open: false });
         }
     }
     fn cursor(&mut self) -> Option<Point> {
         self.cursor
+    }
+    fn backdrop(&mut self, blur: f32, dim: f32) {
+        let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        self.backdrop = (unit(blur), unit(dim));
+    }
+    fn overlay(&mut self, shapes: Vec<Shape>) {
+        self.overlay = tidy_shapes(shapes);
+    }
+    fn text_width(&mut self, text: String, size: f32) -> f32 {
+        let text = clip(text);
+        let width = self.font.as_ref().map_or(text.chars().count() as f32 * GuiFont::GUESS, |f| f.width(&text));
+        width * label_size(size, self.gui.scale)
+    }
+    fn metrics(&mut self) -> GuiMetrics {
+        self.gui
     }
 }
 impl render::Host for State {

@@ -7,8 +7,10 @@
 //! of columns (1, 2) and (-3, 40), `/heights` chats the answers come back,
 //! `/data <n>` gives a post pass the words 0..n, `/columns <tag> <n> <below>
 //! <above>` asks for the blocks of n columns, `/blocks` chats the answers, `/sprites <name>...` chats
-//! what `atlas.block-sprites` says of each block (and `atlas.resources-version`); `tick` and `frame` do
-//! nothing, to measure the cost of a call.
+//! what `atlas.block-sprites` says of each block (and `atlas.resources-version`), `/paint` opens a screen with
+//! one of each of `ui.paint`'s shapes and a backdrop, `/overlay [off]` sets (or removes) an overlay of two shapes,
+//! `/scroll` chats `input.poll-scroll`, `/measure <size> <text>` chats `ui.text-width` and `ui.metrics`; `tick`
+//! and `frame` do nothing, to measure the cost of a call.
 use horizon_mod_sdk::{Mod, Registration, atlas, chat, input, render, storage, ui, world};
 
 struct Guest {
@@ -20,7 +22,7 @@ impl Mod for Guest {
         let hooks = [
             "spin", "panic", "grow", "hello", "save", "load", "save_key", "fly", "screen", "typed",
             "surface", "heights", "data", "history", "warp", "warpdata", "hold", "tint", "offset", "shift", "clear", "columns", "blocks",
-            "sprites",
+            "sprites", "paint", "overlay", "scroll", "measure",
         ]
         .into_iter()
         .fold(Registration::new(), Registration::command)
@@ -68,6 +70,44 @@ impl Mod for Guest {
             }
             "screen" => {
                 ui::show(&[]);
+                Ok(None)
+            }
+            "paint" => {
+                let p = |x, y| ui::Point { x, y };
+                let rect = ui::Rect { x: -20.0, y: -10.0, w: 40.0, h: 20.0 };
+                let stroke = ui::Stroke { width: 1.5, color: 0xFFFF_FFFF, dash_on: 4.0, dash_off: 2.0 };
+                let style = ui::LabelStyle { size: 1.5, color: 0xC0FF_FFFF, align: ui::Align::Center, shadow: true };
+                let sector = ui::Sector { center: p(0.0, 0.0), inner: 30.0, outer: 60.0, start: 0.0, end: 1.0 };
+                ui::paint(&[
+                    ui::Shape::Basic(ui::Draw::Fill((rect, 0x8000_0000))),
+                    ui::Shape::Sector((sector, 0xFF20_4060, 0xFF40_80C0, Some(stroke))),
+                    ui::Shape::Line((vec![p(0.0, 0.0), p(10.5, 3.25), p(20.0, -4.0)], stroke, true)),
+                    ui::Shape::Fan((p(0.0, 0.0), vec![p(5.0, 0.0), p(0.0, 5.0), p(-5.0, 0.0)], 0xFFFF_0000, 0x00FF_0000)),
+                    ui::Shape::Rounded((rect, 4.0, 0xFF10_1010, None)),
+                    ui::Shape::Image(("gui/sprites/hud/heart/full".into(), rect, 0xFFFF_FFFF, 3.0)),
+                    ui::Shape::Label(("Uplink".into(), p(0.0, -40.0), style)),
+                ]);
+                ui::backdrop(0.5, 0.25);
+                Ok(None)
+            }
+            "overlay" => {
+                if args == "off" {
+                    ui::overlay(&[]);
+                } else {
+                    let rect = ui::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 };
+                    ui::overlay(&[ui::Shape::Basic(ui::Draw::Fill((rect, 0xFFFF_FFFF))), ui::Shape::Rounded((rect, 2.0, 0xFF00_0000, None))]);
+                }
+                Ok(None)
+            }
+            "scroll" => {
+                chat::show(&format!("{}", input::poll_scroll()));
+                Ok(None)
+            }
+            "measure" => {
+                let (size, text) = args.split_once(' ').ok_or("Usage: /measure <size> <text>")?;
+                let size: f32 = size.parse().map_err(|_| "Usage: /measure <size> <text>")?;
+                let m = ui::metrics();
+                chat::show(&format!("{} {} {} {}", ui::text_width(text, size), m.width, m.height, m.scale));
                 Ok(None)
             }
             "typed" => {
