@@ -87,7 +87,12 @@ pub(super) fn draw(
                 Pen::new(batch, white).rounded(cx + r.x, cy + r.y, r.w, r.h, *radius, fill, stroke.as_ref());
             }
             Shape::Image((name, r, tint, radius)) => {
-                let Some(uv) = atlas.sprites.get(name.as_str()).copied() else {
+                // The atlas keeps the game's GUI sprites under `gui/sprites/`; a mod names them as the game does
+                // (`hud/heart/full`), or by the full path, or its own as `<mod>:<path>`.
+                let found = atlas.sprites.get(name.as_str()).or_else(|| {
+                    (!name.contains(':')).then(|| atlas.sprites.get(&format!("gui/sprites/{name}"))).flatten()
+                });
+                let Some(uv) = found.copied() else {
                     continue;
                 };
                 let tint = hud_vector::argb(*tint);
