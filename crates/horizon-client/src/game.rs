@@ -10367,6 +10367,11 @@ impl Game<'_> {
                 && (self.screen.blurs_background(self.pause_menu)
                     || (self.screen == Screen::Win && self.win_screen_pauses())));
         let radius = self.settings.menu_blur as f32;
+        // `ui.backdrop`: a mod's screen blurs the world under it by its share of the menu blur.
+        if !blurred && self.title.is_none() && self.screen == Screen::Mod {
+            let radius = radius * self.mod_backdrop_blur();
+            return (radius >= 0.5).then_some(radius);
+        }
         (blurred && radius >= 1.0).then_some(radius)
     }
     /// `LevelExtractor` / `LevelRenderer`: the world border wall this frame.

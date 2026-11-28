@@ -278,6 +278,9 @@ impl Game<'_> {
     pub(super) fn mod_screen_type(&mut self, _text: &str) {}
     pub(super) fn draw_mod_screen(&self, _batch: &mut HudBatch) {}
     pub(super) fn draw_mod_overlays(&self, _batch: &mut HudBatch) {}
+    pub(super) fn mod_backdrop_blur(&self) -> f32 {
+        0.0
+    }
     pub(super) fn mod_screen_scroll(&mut self, _notches: f32) {}
 }
 
@@ -1033,13 +1036,17 @@ impl Game<'_> {
         let Some(shapes) = self.mods.mods.screen(id) else {
             return;
         };
-        // `ui.backdrop`: the world darkened under the screen (its blur comes with the menu blur's pass).
+        // `ui.backdrop`: the world darkened under the screen, over its blur (`Game::menu_blur`).
         let (_blur, dim) = self.mods.mods.backdrop(id);
         if dim > 0.0 {
             let a = (dim * 255.0).round() as u8;
             batch.fill(&self.gui.atlas, 0.0, 0.0, batch.width, batch.height, rgba(0, 0, 0, a));
         }
         self.draw_mod_shapes(batch, shapes);
+    }
+    /// How much of the menu blur the open mod screen's backdrop asks for (`ui.backdrop`), 0 to 1.
+    pub(super) fn mod_backdrop_blur(&self) -> f32 {
+        self.mods.screen.as_deref().map_or(0.0, |id| self.mods.mods.backdrop(id).0)
     }
     /// The mods' overlays (`ui.overlay`), drawn with the HUD while playing.
     pub(super) fn draw_mod_overlays(&self, batch: &mut HudBatch) {
