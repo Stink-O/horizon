@@ -91,6 +91,7 @@ pub mod hotbar;
 pub mod hud;
 pub mod hud_layout;
 pub mod hud_overlays;
+pub mod hud_vector;
 pub mod hunger;
 pub mod input;
 pub mod interaction_input;

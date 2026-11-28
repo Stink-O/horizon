@@ -1,16 +1,25 @@
 //! A mod's shapes (capability `ui`: `ui.show`, `ui.paint`, `ui.overlay`) into the GUI's vertices.
 //!
-//! The richer cases are drawn here from the GUI's own quads: sectors, lines, fans and rounded rectangles as
-//! polygons (their edges not yet anti-aliased), labels as the game's text scaled to their snapped size, images
-//! cover-fitted (their rounded corners not yet clipped).
-use horizon_client::hud::{HudAtlas, HudBatch, HudVertex, rgba};
-use horizon_mods::{Align, Draw, Point, Shape, Stroke, label_size};
+//! The old cases are drawn as before; the richer ones go through `hud_vector`'s anti-aliased pen (sectors, lines,
+//! fans, rounded rectangles, images clipped to rounded corners) and the game's font (labels, at a whole number of
+//! screen pixels a font pixel, set on the screen's pixel grid). All in the order given, in the one batch.
+use horizon_client::hud::{HudAtlas, HudBatch, rgba};
+use horizon_client::hud_vector::{self, Line, Pen};
+use horizon_mods::{Align, Draw, Point, Sector, Shape, Stroke, label_size};
+use std::collections::HashSet;
 use std::f32::consts::TAU;
+
+/// The most vertices one list of shapes may add to a frame (a few hundred shapes take some tens of thousands).
+const MAX_VERTICES: usize = 1 << 20;
 
 /// 0xAARRGGBB as the GUI's vertex colour.
 pub(super) fn argb(c: u32) -> u32 {
     let [a, r, g, b] = c.to_be_bytes();
     rgba(r, g, b, a)
+}
+
+fn line(s: &Stroke) -> Line {
+    Line { width: s.width, color: hud_vector::argb(s.color), dash: Some((s.dash_on, s.dash_off)) }
 }
 
 /// Draws `shapes` with the GUI's centre at `cx`, `cy`; `item` draws an item (`Draw::Item`) as the hotbar does.
@@ -23,7 +32,13 @@ pub(super) fn draw(
     mut item: impl FnMut(&mut HudBatch, &str, &str, f32, f32, f32),
 ) {
     let white = atlas.white_uv();
+    let shared = SharedEdges::find(shapes);
+    let first = batch.vertices.len();
     for shape in shapes {
+        // However big a mod draws its shapes, one list's triangles stay within a frame's reach.
+        if batch.vertices.len() - first > MAX_VERTICES {
+            break;
+        }
         match shape {
             Shape::Basic(d) => match d {
                 Draw::Fill((r, color)) => batch.fill(atlas, cx + r.x, cy + r.y, r.w, r.h, argb(*color)),
@@ -47,91 +62,36 @@ pub(super) fn draw(
                 }
             },
             Shape::Sector((s, inner_color, outer_color, stroke)) => {
-                let (c, inner, outer) = ([cx + s.center.x, cy + s.center.y], s.inner.max(0.0), s.outer.max(0.0));
-                if !(s.start.is_finite() && s.end.is_finite() && outer > inner) {
-                    continue;
-                }
-                let whole = s.end - s.start >= TAU;
-                let (start, sweep) = if whole { (0.0, TAU) } else { (s.start, (s.end - s.start).max(0.0)) };
-                let n = arc_steps(outer, sweep);
-                let at = |r: f32, i: usize| {
-                    let a = start + sweep * i as f32 / n as f32;
-                    [c[0] + r * a.cos(), c[1] + r * a.sin()]
-                };
+                let c = [cx + s.center.x, cy + s.center.y];
+                let mut pen = Pen::new(batch, white);
                 if *inner_color != 0 || *outer_color != 0 {
-                    let (ci, co) = (argb(*inner_color), argb(*outer_color));
-                    for i in 0..n {
-                        quad(batch, white, [at(inner, i), at(outer, i), at(outer, i + 1), at(inner, i + 1)], [ci, co, co, ci]);
-                    }
+                    let (ci, co) = (hud_vector::argb(*inner_color), hud_vector::argb(*outer_color));
+                    pen.sector(c, s.inner, s.outer, s.start, s.end, ci, co, shared.edges(s));
                 }
                 if let Some(stroke) = stroke {
-                    let mut rim: Vec<[f32; 2]> = (0..=n).map(|i| at(outer, i)).collect();
-                    if whole {
-                        rim.pop();
-                        polyline(batch, white, &rim, stroke, true);
-                        if inner > 0.0 {
-                            let hole: Vec<[f32; 2]> = (0..n).map(|i| at(inner, i)).collect();
-                            polyline(batch, white, &hole, stroke, true);
-                        }
-                    } else {
-                        if inner > 0.0 {
-                            rim.extend((0..=n).rev().map(|i| at(inner, i)));
-                        } else {
-                            rim.push(c);
-                        }
-                        polyline(batch, white, &rim, stroke, true);
-                    }
+                    pen.sector_outline(c, s.inner, s.outer, s.start, s.end, &line(stroke));
                 }
             }
             Shape::Line((points, stroke, closed)) => {
                 let p: Vec<[f32; 2]> = points.iter().map(|p| [cx + p.x, cy + p.y]).collect();
-                polyline(batch, white, &p, stroke, *closed);
+                Pen::new(batch, white).line(&p, *closed, &line(stroke));
             }
             Shape::Fan((centre, rim, centre_color, rim_color)) => {
-                if rim.len() < 2 {
-                    continue;
-                }
-                let c = [cx + centre.x, cy + centre.y];
-                let (cc, cr) = (argb(*centre_color), argb(*rim_color));
-                let at = |p: &Point| [cx + p.x, cy + p.y];
-                for i in 0..rim.len() {
-                    let (a, b) = (at(&rim[i]), at(&rim[(i + 1) % rim.len()]));
-                    quad(batch, white, [c, a, b, b], [cc, cr, cr, cr]);
-                }
+                let p: Vec<[f32; 2]> = rim.iter().map(|p| [cx + p.x, cy + p.y]).collect();
+                let (cc, rc) = (hud_vector::argb(*centre_color), hud_vector::argb(*rim_color));
+                Pen::new(batch, white).fan([cx + centre.x, cy + centre.y], &p, cc, rc);
             }
             Shape::Rounded((r, radius, color, stroke)) => {
-                let outline = rounded_outline(cx + r.x, cy + r.y, r.w, r.h, *radius);
-                if *color != 0 && outline.len() >= 3 {
-                    let c = [cx + r.x + r.w / 2.0, cy + r.y + r.h / 2.0];
-                    let col = argb(*color);
-                    for i in 0..outline.len() {
-                        let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
-                        quad(batch, white, [c, a, b, b], [col; 4]);
-                    }
-                }
-                if let Some(stroke) = stroke {
-                    polyline(batch, white, &outline, stroke, true);
-                }
+                let stroke = stroke.as_ref().map(line);
+                let fill = hud_vector::argb(*color);
+                Pen::new(batch, white).rounded(cx + r.x, cy + r.y, r.w, r.h, *radius, fill, stroke.as_ref());
             }
-            Shape::Image((name, r, tint, _radius)) => {
-                let Some(mut uv) = atlas.sprites.get(name.as_str()).copied() else {
+            Shape::Image((name, r, tint, radius)) => {
+                let Some(uv) = atlas.sprites.get(name.as_str()).copied() else {
                     continue;
                 };
-                if r.w <= 0.0 || r.h <= 0.0 || uv.w == 0 || uv.h == 0 {
-                    continue;
-                }
-                // Cover: crop the texture's longer side about its middle to the rectangle's shape.
-                let (tex, want) = (uv.w as f32 / uv.h as f32, r.w / r.h);
-                if tex > want {
-                    let keep = want / tex;
-                    let (mid, half) = ((uv.u0 + uv.u1) / 2.0, (uv.u1 - uv.u0) * keep / 2.0);
-                    (uv.u0, uv.u1) = (mid - half, mid + half);
-                } else if tex < want {
-                    let keep = tex / want;
-                    let (mid, half) = ((uv.v0 + uv.v1) / 2.0, (uv.v1 - uv.v0) * keep / 2.0);
-                    (uv.v0, uv.v1) = (mid - half, mid + half);
-                }
-                batch.rect_uv(cx + r.x, cy + r.y, r.w, r.h, uv, argb(*tint));
+                let tint = hud_vector::argb(*tint);
+                Pen::new(batch, white).image(uv, (uv.w, uv.h), cx + r.x, cy + r.y, r.w, r.h, tint, *radius);
             }
             Shape::Label((text, at, style)) => {
                 let s = label_size(style.size, batch.scale);
@@ -142,7 +102,12 @@ pub(super) fn draw(
                         Align::Center => w / 2.0,
                         Align::Right => w,
                     };
-                let y = cy + at.y;
+                // On the screen's pixel grid, so each font pixel is the same whole number of screen pixels.
+                let snap = |v: f32| (v * batch.scale).round() / batch.scale;
+                let (x, y) = (snap(x), snap(cy + at.y));
+                if !(x.is_finite() && y.is_finite()) {
+                    continue;
+                }
                 let start = batch.vertices.len();
                 batch.text(atlas, text, x, y, argb(style.color), style.shadow);
                 if (s - 1.0).abs() > 1e-4 {
@@ -153,93 +118,53 @@ pub(super) fn draw(
     }
 }
 
-/// How many straight pieces an arc of radius `r` (GUI pixels) sweeping `sweep` radians is drawn with.
-fn arc_steps(r: f32, sweep: f32) -> usize {
-    ((r.sqrt() * 4.0 * sweep / TAU).ceil() as usize).clamp(4, 256)
+/// The sector edges two filled sectors of one list share (one's inner radius the other's outer about the same
+/// centre, or one's start bearing the other's end): drawn reaching a ramp past the edge, so the two close up with no
+/// seam of what is under them.
+#[derive(Default)]
+struct SharedEdges {
+    /// Inner radii, outer radii, start bearings, end bearings.
+    sets: [HashSet<(i32, i32, i32)>; 4],
 }
-
-/// A quad with a colour a corner (a triangle when the last two corners are the same).
-fn quad(batch: &mut HudBatch, uv: [f32; 2], p: [[f32; 2]; 4], c: [u32; 4]) {
-    for i in [0, 1, 2, 0, 2, 3] {
-        batch.vertices.push(HudVertex { pos: p[i], uv, color: c[i], depth: 0.0 });
+impl SharedEdges {
+    fn key(c: &Point, v: f32) -> (i32, i32, i32) {
+        let q = |v: f32| (v * 16.0).round().clamp(-1.0e9, 1.0e9) as i32;
+        (q(c.x), q(c.y), q(v))
     }
-}
-
-/// A rectangle's outline with its corners rounded to `radius` (at most half the shorter side).
-fn rounded_outline(x: f32, y: f32, w: f32, h: f32, radius: f32) -> Vec<[f32; 2]> {
-    if !(w > 0.0 && h > 0.0) {
-        return Vec::new();
+    fn bearing(c: &Point, a: f32) -> (i32, i32, i32) {
+        let turn = (a.rem_euclid(TAU) / TAU * 4096.0).round() as i32 % 4096;
+        (Self::key(c, 0.0).0, Self::key(c, 0.0).1, turn)
     }
-    let r = if radius.is_finite() { radius.clamp(0.0, w.min(h) / 2.0) } else { 0.0 };
-    if r <= 0.0 {
-        return vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+    fn whole(s: &Sector) -> bool {
+        s.end - s.start >= TAU - 1.0e-5
     }
-    let n = arc_steps(r, TAU / 4.0);
-    let corners = [
-        ([x + w - r, y + r], -TAU / 4.0),
-        ([x + w - r, y + h - r], 0.0),
-        ([x + r, y + h - r], TAU / 4.0),
-        ([x + r, y + r], TAU / 2.0),
-    ];
-    let mut out = Vec::with_capacity(4 * (n + 1));
-    for (c, a0) in corners {
-        for i in 0..=n {
-            let a = a0 + TAU / 4.0 * i as f32 / n as f32;
-            out.push([c[0] + r * a.cos(), c[1] + r * a.sin()]);
+    fn keys(s: &Sector) -> [Option<(i32, i32, i32)>; 4] {
+        let r = |v: f32| (v > 0.0 && v.is_finite()).then(|| Self::key(&s.center, v));
+        let b = |a: f32| (!Self::whole(s) && a.is_finite()).then(|| Self::bearing(&s.center, a));
+        [r(s.inner), r(s.outer), b(s.start), b(s.end)]
+    }
+    fn find(shapes: &[Shape]) -> Self {
+        let mut out = Self::default();
+        // Most lists have at most one sector, and nothing to share.
+        if shapes.iter().filter(|s| matches!(s, Shape::Sector(_))).nth(1).is_none() {
+            return out;
         }
-    }
-    out
-}
-
-/// A line through `points` `stroke.width` wide, dashed as the stroke says (segment quads; round joins and ends come
-/// with the anti-aliased renderer).
-fn polyline(batch: &mut HudBatch, uv: [f32; 2], points: &[[f32; 2]], stroke: &Stroke, closed: bool) {
-    let half = stroke.width.max(0.0) / 2.0;
-    if points.len() < 2 || half <= 0.0 || !half.is_finite() || stroke.color >> 24 == 0 {
-        return;
-    }
-    let color = argb(stroke.color);
-    let dashed = stroke.dash_on > 0.0 && stroke.dash_off > 0.0;
-    let period = stroke.dash_on + stroke.dash_off;
-    let mut along = 0.0f32;
-    let count = if closed { points.len() } else { points.len() - 1 };
-    for i in 0..count {
-        let (a, b) = (points[i], points[(i + 1) % points.len()]);
-        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
-        let len = (dx * dx + dy * dy).sqrt();
-        if !(len > 1e-6) {
-            continue;
-        }
-        let mut piece = |t0: f32, t1: f32| {
-            let (ux, uy) = (dx / len, dy / len);
-            let (nx, ny) = (-uy * half, ux * half);
-            let p0 = [a[0] + ux * t0, a[1] + uy * t0];
-            let p1 = [a[0] + ux * t1, a[1] + uy * t1];
-            quad(
-                batch,
-                uv,
-                [[p0[0] + nx, p0[1] + ny], [p1[0] + nx, p1[1] + ny], [p1[0] - nx, p1[1] - ny], [p0[0] - nx, p0[1] - ny]],
-                [color; 4],
-            );
-        };
-        if !dashed {
-            piece(0.0, len);
-        } else {
-            let mut t = 0.0;
-            while t < len {
-                let phase = (along + t) % period;
-                if phase < stroke.dash_on {
-                    let end = (t + stroke.dash_on - phase).min(len);
-                    piece(t, end);
-                    t = end;
-                } else {
-                    t = (t + period - phase).min(len);
-                }
-                if t >= len {
-                    break;
+        for shape in shapes {
+            if let Shape::Sector((s, ci, co, _)) = shape
+                && (*ci != 0 || *co != 0)
+            {
+                for (set, key) in out.sets.iter_mut().zip(Self::keys(s)) {
+                    set.extend(key);
                 }
             }
         }
-        along += len;
+        out
+    }
+    /// Which of the sector's edges (inner, outer, start, end) another meets: its inner radius another's outer, and
+    /// so on.
+    fn edges(&self, s: &Sector) -> [bool; 4] {
+        let k = Self::keys(s);
+        let meets = |i: usize, other: usize| k[i].is_some_and(|key| self.sets[other].contains(&key));
+        [meets(0, 1), meets(1, 0), meets(2, 3), meets(3, 2)]
     }
 }
