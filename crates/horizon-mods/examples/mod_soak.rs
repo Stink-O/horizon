@@ -17,6 +17,8 @@
 //! asked for, so `render.post-ready` and `render.warp-ready` answer false a while and then true, as the game's
 //! threads make them (API 14). The designator is pressed once the pass is built, as a player waits for a loading
 //! note; one fire in four it is pressed at once first.
+//! `render.distances` answers `SOAK_VIEW` (`RENDER,FAR` in chunks; default `12,0`: the game's default render
+//! distance with the far terrain off, so a mod that tells the player their settings fall short does).
 //! Prints each hook's worst call; exits 1 if the mod stopped, or any call used over `SOAK_MAX` (percent, default 50)
 //! of its fuel.
 //! Copy the mod somewhere first: its `storage` is kept beside it.
@@ -740,6 +742,11 @@ fn main() {
     // (the GUI as at 2560 x 1440, scale 4, and the font's advances, as the game gives them for ui.metrics and
     // ui.text-width)
     s.mods.set_gui_metrics(640.0, 360.0, 4.0);
+    // (how far the world is drawn, for render.distances)
+    let view = std::env::var("SOAK_VIEW").unwrap_or_default();
+    let mut view = view.split(',').map(|n| n.trim().parse::<u32>().ok());
+    let (near, far) = (view.next().flatten().unwrap_or(12), view.next().flatten().unwrap_or(0));
+    s.mods.set_view_distances(near, far);
     let font = s.mods.gui_font();
     for c in ' '..='~' {
         font.set(c, if "il.,:;'!|".contains(c) { 2.0 } else { 6.0 });

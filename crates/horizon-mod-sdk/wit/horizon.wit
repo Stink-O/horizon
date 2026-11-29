@@ -382,6 +382,16 @@ interface atlas {
 /// the world (under the hand and the HUD), before a shader pack's own
 /// post-processing, if any.
 interface render {
+    /// How far the game draws the world round the player, in chunks, as the player's settings and this computer
+    /// have it (API 14).
+    record view-distances {
+        /// The render distance: how far the world's own blocks are drawn (on a server that sends less, what it
+        /// sends).
+        render: u32,
+        /// How far the far terrain is drawn (the LOD Distance setting, as this graphics adapter uses it); 0 when
+        /// it is off or this world has none.
+        far: u32,
+    }
     /// The pass: a WGSL fragment shader with an `fs_main` entry, after the
     /// mod pass prelude (docs/mods.md, "A mod's post pass": the world's
     /// colour and depth, a `Frame` uniform and helpers). Compiled once per
@@ -473,6 +483,10 @@ interface render {
     /// the view (not the player) with smooth noise, scaled by the player's
     /// Distortion Effects option.
     shake: func(strength: f32, seconds: f32);
+    /// How far the world is drawn as the settings stand, as of this call: for a mod whose effect is seen from far
+    /// off to tell the player when their settings won't show it. Read only: a mod can't change them. 0 and 0
+    /// before a world is drawn (API 14).
+    distances: func() -> view-distances;
 }
 
 /// Capability `world`: the world around the player, and changes to it.

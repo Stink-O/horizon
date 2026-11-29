@@ -361,6 +361,15 @@ Access: capability `render`.
 
 Capability `render`: a post-processing pass the mod supplies, drawn over the world (under the hand and the HUD), before a shader pack's own post-processing, if any.
 
+### record `view-distances`
+
+How far the game draws the world round the player, in chunks, as the player's settings and this computer have it (API 14).
+
+| Field | Type | |
+| --- | --- | --- |
+| `render` | `u32` | The render distance: how far the world's own blocks are drawn (on a server that sends less, what it sends). |
+| `far` | `u32` | How far the far terrain is drawn (the LOD Distance setting, as this graphics adapter uses it); 0 when it is off or this world has none. |
+
 | Function | Signature | What it does |
 | --- | --- | --- |
 | `set-post` | `func(wgsl: string)` | The pass: a WGSL fragment shader with an `fs_main` entry, after the mod pass prelude (docs/mods.md, "A mod's post pass": the world's colour and depth, a `Frame` uniform and helpers). Compiled once per distinct source; an error is logged and the pass skipped. A pass may also draw its costly part at half size: `fs_half` and `fs_join` beside `fs_main` (docs/mods.md, "A half-size stage"). |
@@ -378,6 +387,7 @@ Capability `render`: a post-processing pass the mod supplies, drawn over the wor
 | `set-hand-tint` | `func(r: f32, g: f32, b: f32)` | Tints the first-person hand and the held item, which are drawn after the post pass and so out of its reach: their colour is multiplied by (r, g, b), 1, 1, 1 (the default) changing nothing, each clamped to 0 to 8 (not a number: 1). So a pass that darkens or lights the world can take the hand with it. Kept until changed, and back to 1, 1, 1 when the mod stops and when the player leaves the world. |
 | `set-view-offset` | `func(x: f64, y: f64, z: f64)` | Draws the world from `x`, `y`, `z` blocks away from the local player's eye, from this frame on (the camera, in first and third person; the first-person hand goes with it): for a player standing on land a world warp draws moved, so they see it from where it is drawn while they walk and collide where it really is. Only the picture moves: what the game decides by where the eye is (the block or fluid the head is in and its overlay and fog, what the crosshair is on, what is heard, the chunks loaded and drawn) still goes by the real eye. (0, 0, 0) puts it back; so do `clear-post`, another dimension and leaving the world. A value that is not a number is left out; each component is clamped to -512..512. |
 | `shake` | `func(strength: f32, seconds: f32)` | Shakes the camera: a jolt of `strength` (0 to 1, 1 the hardest) that fades out over `seconds` (at most 30). Jolts add up. The game turns the view (not the player) with smooth noise, scaled by the player's Distortion Effects option. |
+| `distances` | `func() -> view-distances` | How far the world is drawn as the settings stand, as of this call: for a mod whose effect is seen from far off to tell the player when their settings won't show it. Read only: a mod can't change them. 0 and 0 before a world is drawn (API 14). |
 
 ## `world`
 

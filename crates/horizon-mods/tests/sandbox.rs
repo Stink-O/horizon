@@ -595,6 +595,26 @@ fn a_mod_is_told_when_its_pass_and_its_warp_are_built() {
     assert_eq!(ready(&mut mods).as_deref(), Some("post false warp false"));
 }
 
+/// `render.distances` answers what the game last gave: nothing before a world is drawn, then the render
+/// distance and the far terrain's, 0 with the far terrain off.
+#[test]
+fn a_mod_reads_how_far_the_world_is_drawn() {
+    let mut mods = load("horizon_mods_test_guest.hmod");
+    let view = |mods: &mut Mods| {
+        mods.drain();
+        mods.command("view");
+        mods.drain().into_iter().find_map(|o| match o {
+            Output::Chat { text, .. } => Some(text),
+            _ => None,
+        })
+    };
+    assert_eq!(view(&mut mods).as_deref(), Some("render 0 far 0"), "no world drawn yet");
+    mods.set_view_distances(12, 0);
+    assert_eq!(view(&mut mods).as_deref(), Some("render 12 far 0"), "the far terrain off");
+    mods.set_view_distances(16, 256);
+    assert_eq!(view(&mut mods).as_deref(), Some("render 16 far 256"));
+}
+
 /// The game's stand-in for the atlas: a grass block (its top tinted, its sides overlaid) and nothing else.
 struct GrassOnly(u64);
 impl AtlasLookup for GrassOnly {

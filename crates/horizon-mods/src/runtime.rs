@@ -22,6 +22,7 @@ pub use bindings::horizon::mods::{
     game::{Clock, Player},
     hud::{Corner, Line},
     input::{Click, Event as InputEvent, HeldItem, ItemUse, Typed},
+    render::ViewDistances,
     ui::{Align, Draw, GuiMetrics, LabelStyle, Point, Rect, Sector, Shape, Stroke},
     world::{BlockEdit, BlockRun, ColumnBlocks, Heightmap, Hit, SurfaceHeights},
 };
@@ -322,6 +323,8 @@ struct State {
     /// Which pass and which warp the game has built, of those this mod last gave (`Mods::set_render_built`).
     post_built: Option<u64>,
     warp_built: Option<u64>,
+    /// `render.distances`: how far the game draws the world, as of this call.
+    view: ViewDistances,
     warp_source: Option<(Arc<str>, u64)>,
     /// `render.warp-on`: the anchor, the copies, their radius.
     warp_on: Option<([f64; 3], u32, f32)>,
@@ -369,6 +372,14 @@ pub struct Mods {
     font: Option<Arc<GuiFont>>,
     /// The post pass and the world warp the game has built, by their sources' versions (`set_render_built`).
     render_built: (Option<u64>, Option<u64>),
+    /// How far the game draws the world (`render.distances`), as the game last gave it.
+    view: ViewDistances,
+}
+
+impl Default for ViewDistances {
+    fn default() -> Self {
+        ViewDistances { render: 0, far: 0 }
+    }
 }
 
 impl Default for GuiMetrics {
@@ -569,6 +580,7 @@ impl Mods {
         let snapshot = self.snapshot.clone();
         let atlas = self.atlas.clone();
         let (gui, font) = (self.gui, self.font.clone());
+        let view = self.view;
         let (engine, linker) = self.engine()?;
         let component =
             Component::new(engine, wasm).map_err(|e| format!("not a component: {e}"))?;
@@ -613,6 +625,7 @@ impl Mods {
             post_asked: None,
             post_built: None,
             warp_built: None,
+            view,
             warp_source: None,
             warp_on: None,
             warp_data: Arc::from(Vec::new()),
@@ -712,6 +725,7 @@ impl Mods {
         run.store.data_mut().gui = self.gui;
         run.store.data_mut().font.clone_from(&self.font);
         (run.store.data_mut().post_built, run.store.data_mut().warp_built) = self.render_built;
+        run.store.data_mut().view = self.view;
         run.store.data_mut().storage_budget = STORAGE_WRITE_BUDGET;
         let screen_open = run.store.data().screen.is_some();
         run.store.data_mut().cursor = self
@@ -1044,6 +1058,11 @@ impl Mods {
     /// `render_asked` gave: what `render.post-ready` and `render.warp-ready` answer from the mods' next call on.
     pub fn set_render_built(&mut self, post: Option<u64>, warp: Option<u64>) {
         self.render_built = (post, warp);
+    }
+    /// How far the game draws the world, in chunks, for `render.distances` from the mods' next call on: the
+    /// render distance, and the far terrain's distance (0: off, or none in this world).
+    pub fn set_view_distances(&mut self, render: u32, far: u32) {
+        self.view = ViewDistances { render, far };
     }
     /// The first running mod's post-processing pass, when it has a source
     /// and parameters.
@@ -1431,6 +1450,9 @@ impl render::Host for State {
     }
     fn warp_ready(&mut self) -> bool {
         self.warp_source.as_ref().is_some_and(|(_, version)| self.warp_built == Some(*version))
+    }
+    fn distances(&mut self) -> ViewDistances {
+        self.view
     }
     fn set_params(&mut self, params: Vec<f32>) {
         let mut p = [0.0; POST_PARAMS];

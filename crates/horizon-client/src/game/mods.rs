@@ -609,6 +609,7 @@ impl Game<'_> {
             let snapshot = self.mod_snapshot();
             self.mods.mods.set_snapshot(snapshot);
             self.sync_mod_gui();
+            self.sync_mod_view();
             let ticks = self.ticks;
             horizon_client::spans::time("tick_mods", || self.mods.mods.tick(ticks));
             self.show_mod_output();
@@ -706,6 +707,7 @@ impl Game<'_> {
         });
         self.mods.mods.set_cursor(cursor);
         self.sync_mod_gui();
+        self.sync_mod_view();
         self.mods_follow_dimension();
         self.mods.mods.frame(elapsed.as_secs_f32());
         self.show_mod_output();
@@ -1106,6 +1108,19 @@ impl Game<'_> {
         for c in font.wanted() {
             font.set(c, atlas_font.glyph(c).advance);
         }
+    }
+    /// What `render.distances` answers from: the render distance as this world is drawn (a server that sends
+    /// less included), and the far terrain's distance when this world has far terrain (0 otherwise). Nothing while
+    /// no world is drawn.
+    fn sync_mod_view(&mut self) {
+        let (near, far) = match &self.player {
+            Some(_) => (
+                self.streaming.radius.max(0) as u32,
+                if self.lod.is_some() { self.lod_distance() } else { 0 },
+            ),
+            None => (0, 0),
+        };
+        self.mods.mods.set_view_distances(near, far);
     }
 
     // ---- capability `world` ------------------------------------------------

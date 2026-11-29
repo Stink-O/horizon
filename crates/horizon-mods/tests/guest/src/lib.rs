@@ -21,7 +21,7 @@ impl Mod for Guest {
     fn init() -> Result<(Self, Registration), String> {
         let hooks = [
             "spin", "panic", "grow", "hello", "save", "load", "save_key", "fly", "screen", "typed",
-            "surface", "heights", "data", "history", "warp", "warpdata", "hold", "tint", "offset", "shift", "clear", "ready", "columns", "blocks",
+            "surface", "heights", "data", "history", "warp", "warpdata", "hold", "tint", "offset", "shift", "clear", "ready", "view", "columns", "blocks",
             "sprites", "paint", "overlay", "scroll", "measure",
         ]
         .into_iter()
@@ -252,6 +252,11 @@ impl Mod for Guest {
             }
             "ready" => {
                 chat::show(&format!("post {} warp {}", render::post_ready(), render::warp_ready()));
+                Ok(None)
+            }
+            "view" => {
+                let v = render::distances();
+                chat::show(&format!("render {} far {}", v.render, v.far));
                 Ok(None)
             }
             "data" => {
