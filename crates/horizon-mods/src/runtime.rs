@@ -316,6 +316,12 @@ struct State {
     post_params: Option<[f32; POST_PARAMS]>,
     post_data: Option<(Arc<[u32]>, u64)>,
     post_history: bool,
+    /// The version of the source last given to `set-post`, and whether it has a history: kept through `clear-post`,
+    /// for `post-ready`.
+    post_asked: Option<(u64, bool)>,
+    /// Which pass and which warp the game has built, of those this mod last gave (`Mods::set_render_built`).
+    post_built: Option<u64>,
+    warp_built: Option<u64>,
     warp_source: Option<(Arc<str>, u64)>,
     /// `render.warp-on`: the anchor, the copies, their radius.
     warp_on: Option<([f64; 3], u32, f32)>,
@@ -361,6 +367,8 @@ pub struct Mods {
     gui: GuiMetrics,
     /// The game font's advances (`ui.text-width`).
     font: Option<Arc<GuiFont>>,
+    /// The post pass and the world warp the game has built, by their sources' versions (`set_render_built`).
+    render_built: (Option<u64>, Option<u64>),
 }
 
 impl Default for GuiMetrics {
@@ -602,6 +610,9 @@ impl Mods {
             post_params: None,
             post_data: None,
             post_history: false,
+            post_asked: None,
+            post_built: None,
+            warp_built: None,
             warp_source: None,
             warp_on: None,
             warp_data: Arc::from(Vec::new()),
@@ -700,6 +711,7 @@ impl Mods {
         run.store.data_mut().atlas.clone_from(&self.atlas);
         run.store.data_mut().gui = self.gui;
         run.store.data_mut().font.clone_from(&self.font);
+        (run.store.data_mut().post_built, run.store.data_mut().warp_built) = self.render_built;
         run.store.data_mut().storage_budget = STORAGE_WRITE_BUDGET;
         let screen_open = run.store.data().screen.is_some();
         run.store.data_mut().cursor = self
@@ -1011,6 +1023,27 @@ impl Mods {
     /// The cursor over an open mod screen, from its centre in GUI pixels.
     pub fn set_cursor(&mut self, cursor: Option<(f32, f32)>) {
         self.cursor = cursor;
+    }
+    /// What the first running mod with a pass or a warp last gave, for the game to say which of them it has built
+    /// (`set_render_built`): the pass's version, whether it takes the atlas and a history (kept through
+    /// `clear-post`), and the warp's version.
+    pub fn render_asked(&self) -> (Option<(u64, bool, bool)>, Option<u64>) {
+        let asked = self.entries.iter().find_map(|e| {
+            let s = e.run.as_ref()?.store.data();
+            let warp = s.warp_source.as_ref().map(|(_, version)| *version);
+            let atlas = e
+                .manifest
+                .as_ref()
+                .is_some_and(|m| m.capabilities.contains(&crate::Capability::Atlas));
+            let post = s.post_asked.map(|(version, history)| (version, atlas, history));
+            (post.is_some() || warp.is_some()).then_some((post, warp))
+        });
+        asked.unwrap_or_default()
+    }
+    /// The game has built this pass and this warp (their sources' versions; none: not built), of those
+    /// `render_asked` gave: what `render.post-ready` and `render.warp-ready` answer from the mods' next call on.
+    pub fn set_render_built(&mut self, post: Option<u64>, warp: Option<u64>) {
+        self.render_built = (post, warp);
     }
     /// The first running mod's post-processing pass, when it has a source
     /// and parameters.
@@ -1389,7 +1422,15 @@ impl render::Host for State {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.id.hash(&mut h);
         wgsl.hash(&mut h);
-        self.post_source = Some((Arc::from(wgsl), h.finish()));
+        let version = h.finish();
+        self.post_source = Some((Arc::from(wgsl), version));
+        self.post_asked = Some((version, self.post_history));
+    }
+    fn post_ready(&mut self) -> bool {
+        self.post_asked.is_some_and(|(version, _)| self.post_built == Some(version))
+    }
+    fn warp_ready(&mut self) -> bool {
+        self.warp_source.as_ref().is_some_and(|(_, version)| self.warp_built == Some(*version))
     }
     fn set_params(&mut self, params: Vec<f32>) {
         let mut p = [0.0; POST_PARAMS];
@@ -1409,6 +1450,12 @@ impl render::Host for State {
     }
     fn set_history(&mut self, on: bool) {
         self.post_history = on;
+        // (the pass with a history is another pass than without: `post-ready` is of the one now asked for)
+        if self.post_source.is_some()
+            && let Some((_, history)) = &mut self.post_asked
+        {
+            *history = on;
+        }
     }
     fn set_warp(&mut self, wgsl: String) {
         if wgsl.len() > POST_SOURCE {

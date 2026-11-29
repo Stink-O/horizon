@@ -527,7 +527,8 @@ pub struct Renderer {
     hold_within: Vec<(f64, f64, f64)>,
     warp_kit: warp::Kit,
     warp: Option<warp::Pipelines>,
-    warp_refused: Option<u64>,
+    /// The other warps: kept, being built, refused (gfx/warp.rs).
+    warp_builds: warp::Builds,
     pub hud: HudRenderer,
     /// Vanilla's menu background blur, made on first use.
     menu_blur: Option<crate::menu_blur::MenuBlur>,
@@ -2399,7 +2400,7 @@ impl Renderer {
                 sprite_constants: [sprite_constants[0].1, sprite_constants[1].1],
             },
             warp: None,
-            warp_refused: None,
+            warp_builds: Default::default(),
             hud,
             menu_blur: None,
             info,
@@ -3086,6 +3087,12 @@ impl Renderer {
             );
         }
     }
+    /// Whether a mod's post pass (`version` of its source, with the atlas's bindings, with a history) is built: a
+    /// frame with it is drawn with that pass itself. Its build starts with the first frame it is given to, on a thread
+    /// of its own (gfx/mod_post.rs), and goes on whether or not later frames have it.
+    pub fn mod_post_ready(&self, version: u64, atlas: bool, history: bool) -> bool {
+        self.mod_post.settled(version, atlas, history)
+    }
     pub fn render(&mut self, frame: &Frame) -> Result<bool> {
         let rendered = self.draw_frame(frame);
         // A frame that was not drawn still submits the section copies.
@@ -3219,6 +3226,9 @@ impl Renderer {
             .world_warp
             .as_ref()
             .is_some_and(|w| !frame.title && self.prepare_warp(w));
+        if !warp_on {
+            self.tend_warps();
+        }
         let warp_uniform = frame.world_warp.as_ref().filter(|_| warp_on).map(|w| warp::uniform(w, frame.camera));
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
@@ -3872,10 +3882,15 @@ impl Renderer {
         if let Some(timer) = &mut self.gpu_timer {
             timer.begin(&mut encoder);
         }
-        // A mod's post pass, compiled when its source changes; skipped while it does not compile.
+        // A mod's post pass, built on a thread of its own when its source is new: skipped until it is ready (but for
+        // a ready pass of its kind, drawn meanwhile) and while it does not compile. A frame without one still takes in
+        // the builds that ended.
         let mod_post = frame.mod_post.filter(|mp| {
             !frame.title && self.mod_post.prepare(&self.device, mp.version, mp.source, mp.atlas, mp.history)
         });
+        if mod_post.is_none() {
+            self.mod_post.tend(&self.device);
+        }
         // The world's targets: the screen, or the scaled target of `post`.
         let pack_post = !frame.title && self.pack_post.as_ref().is_some_and(|p| p.1.is_some());
         let scaled = self.world_post.prepare(

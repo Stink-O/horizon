@@ -686,6 +686,13 @@ impl Game<'_> {
         if !self.mods.mods.is_running() {
             return;
         }
+        // (which of the pass and the warp a mod gave are built by now: `render.post-ready`, `render.warp-ready`)
+        if let Some(r) = self.renderer.as_ref() {
+            let (post, warp) = self.mods.mods.render_asked();
+            let post = post.filter(|&(version, atlas, history)| r.mod_post_ready(version, atlas, history));
+            let warp = warp.filter(|&version| r.mod_warp_ready(version));
+            self.mods.mods.set_render_built(post.map(|(version, ..)| version), warp);
+        }
         let cursor = (self.screen == Screen::Mod).then(|| {
             let size = self
                 .renderer

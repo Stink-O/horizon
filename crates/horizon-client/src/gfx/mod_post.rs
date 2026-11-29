@@ -8,11 +8,26 @@
 //! without the stages, or a pass without them, draws `fs_main` alone: the declarations are only the pass's, so the
 //! same source compiles and runs on either.
 //!
-//! The source is compiled when its version changes; one that does not validate is logged and skipped until the
-//! mod gives a new one. One the driver fails to build (wgpu's internal and out-of-memory errors: on Metal, its shader
-//! compiler service dropping the connection on a large pass) is logged and skipped too, and tried again a few
-//! seconds and then half a minute later, since the next try may work; never a device fault that ends the game.
-//! `HORIZON_DEBUG_MOD_POST_FAIL=N` makes the first N builds fail that way, to try this on any machine.
+//! The source is built when its version is new, on a thread of its own (`Passes`): naga and then the driver take from
+//! a tenth of a second to a minute and more for a big pass with nothing in the driver's cache, and no frame waits for
+//! them (but on macOS, where a mod has to see a compiler crash fall inside the frame that asked for the pass). Until a
+//! pass is ready the frame is drawn without it, or with a ready pass of the same kind (see below); a pass asked for
+//! while another is being built is built beside it, and whatever is built is kept (the 32 last asked for), so going
+//! back to one costs nothing. The two pipelines of a half-size stage are built at once, on two threads.
+//!
+//! Two sources of which one is the other with more after it are taken for one pass at two qualities: a mod that
+//! leaves the half-size stage off the end of its source for full quality gives exactly that. While one of the two is
+//! being built (or was refused) the other, if it is ready, is drawn in its place, since the parameters mean the same
+//! to both; no other pass ever stands in, since another pass would read them as its own. And once a pass with a
+//! half-size stage is ready, its `fs_main` is built too, behind everything else (`Ahead`): that is the pipeline of the
+//! same source without the stage, so a switch to it costs only naga's check of it. `HORIZON_MOD_POST_AHEAD=0` turns
+//! that off.
+//!
+//! One that does not validate is logged and skipped until the mod gives a new one. One the driver fails to build
+//! (wgpu's internal and out-of-memory errors: on Metal, its shader compiler service dropping the connection on a large
+//! pass) is logged and skipped too, and tried again a few seconds and then half a minute later, since the next try may
+//! work; never a device fault that ends the game. `HORIZON_DEBUG_MOD_POST_FAIL=N` makes the first N builds fail that
+//! way, to try this on any machine.
 //!
 //! The mod's data (`render.set-data`) is a read-only storage buffer, `mod_data`: one word, 0,
 //! until it gives some, uploaded again only when its version changes.
@@ -30,6 +45,7 @@
 //! and temporal reprojection. Two pictures swap each frame (the second is made the first time a history is asked
 //! for), so the cost is one more picture of memory and one more texture read.
 use bytemuck::{Pod, Zeroable};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// What a mod's pass is given before its own source.
@@ -87,6 +103,7 @@ struct Output {
 
 /// A pass's pipelines: `fs_main` alone, or the half-size stage (`fs_half`, writing `extra` + 1 pictures) and the
 /// join over the world (`fs_join`).
+#[derive(Clone)]
 enum Pipelines {
     Whole(wgpu::RenderPipeline),
     Split {
@@ -96,12 +113,23 @@ enum Pipelines {
     },
 }
 
+/// A pass built: its pipelines, and its module while its `fs_main` may still be built ahead (a pass with a half-size
+/// stage: `Ahead`).
+#[derive(Clone)]
+struct Pass {
+    pipelines: Pipelines,
+    module: Option<wgpu::ShaderModule>,
+}
+
+/// A build thread's stack: naga walks a big pass deeply, and the render thread's stack is no guide.
+const BUILD_STACK: usize = 64 << 20;
+
 /// How long after each driver failure a pass is tried again; once these are used up it waits for a new source.
 const RETRY_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
 
 /// Why a pass's pipelines could not be made.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Failure {
+pub(super) enum Failure {
     /// The source is at fault: it does not validate, or wgpu refuses its pipelines (a validation error, such as a
     /// binding the layout lacks). The same source fails the same way, so it waits for a new one.
     Invalid(String),
@@ -126,67 +154,419 @@ impl Failure {
     }
 }
 
-/// A source's version and what became of it (`P`: its pipelines; generic so the bookkeeping is tested without a
-/// device).
-struct Built<P> {
+/// What tells one built pass from another: its source's version, and the bind group layouts it is built for (the same
+/// source with the atlas or without, with a history or without, is another pass).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
     version: u64,
-    state: State<P>,
+    atlas: bool,
+    history: bool,
 }
 
+/// How many passes are kept (the least lately asked for goes first), and how many builds may be under way at once
+/// (one asked for while these are waits for room).
+const KEPT: usize = 32;
+const BUILDS: usize = 4;
+
+/// What a build's thread sends back: the pipelines or why there are none, how long it took, and on what.
+struct Done<P> {
+    result: Result<P, Failure>,
+    took: Duration,
+    detail: String,
+}
+
+impl<P> Done<P> {
+    /// A build whose thread went without a word.
+    fn stopped() -> Self {
+        Self {
+            result: Err(Failure::Driver("its build stopped".into())),
+            took: Duration::ZERO,
+            detail: String::new(),
+        }
+    }
+}
+
+type Finished<P> = mpsc::Receiver<Done<P>>;
+
+/// What became of a pass asked for.
 enum State<P> {
+    /// Its build is not started: too many are under way.
+    Waiting,
+    /// On a thread of its own; `failures` driver failures before this try.
+    Building { done: Finished<P>, failures: u32 },
+    /// Its pipeline is the `fs_main` that pass `from` is having built ahead (`Ahead`): waiting for that.
+    Borrowing { from: Key },
     Ready(P),
     /// Invalid: skipped until the mod gives another source.
     Refused,
     /// The driver failed `failures` times, the last at `at`: tried again `RETRY_AFTER[failures - 1]` after it.
-    Failed {
-        failures: u32,
-        at: Instant,
-    },
+    Failed { failures: u32, at: Instant },
 }
 
-impl<P> Built<P> {
-    /// Whether `version` is to be built now: it is new, or it failed in the driver and its next try is due.
-    fn due(built: Option<&Self>, version: u64, now: Instant) -> bool {
-        match built {
-            Some(b) if b.version == version => match b.state {
-                State::Failed { failures, at } => RETRY_AFTER
-                    .get(failures as usize - 1)
-                    .is_some_and(|&wait| now >= at + wait),
-                State::Ready(_) | State::Refused => false,
-            },
-            _ => true,
+/// The `fs_main` of a pass with a half-size stage, built once the pass itself is ready and nothing asked for is being
+/// built: the pipeline of the same source without the stage, so a pass that is that (`Passes::want`) need not build it.
+enum Ahead<P> {
+    No,
+    Building(Finished<P>),
+    Ready(P),
+    Failed,
+}
+
+struct Entry<P> {
+    key: Key,
+    source: Arc<str>,
+    state: State<P>,
+    ahead: Ahead<P>,
+    /// The passes of the same kind (`Passes::want`): what may be drawn in this one's place.
+    like: Vec<Key>,
+    /// When it was last asked for (`Passes::clock`).
+    used: u64,
+    /// A newer pass, not of its kind, was asked for while this one was being built: what the build makes is let go
+    /// as it lands (a build can't be stopped part way; the driver's own cache keeps what it compiled).
+    abandoned: bool,
+}
+
+/// The passes asked for so far and what became of each: being built, built and kept, refused. Generic in `P` (a pass's
+/// pipelines) and fed by channels, so it is tested without a device or a thread.
+struct Passes<P> {
+    entries: Vec<Entry<P>>,
+    clock: u64,
+}
+
+impl<P: Clone> Passes<P> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            clock: 0,
         }
     }
 
-    /// What became of `version` after a build that came to `result` at `now`, `built` what it was before.
-    fn after(built: Option<Self>, version: u64, result: Result<P, Failure>, now: Instant) -> Self {
-        let failures = Self::failures(built.as_ref(), version);
-        let state = match result {
-            Ok(p) => State::Ready(p),
-            Err(Failure::Invalid(_)) => State::Refused,
-            Err(Failure::Driver(_)) => State::Failed {
-                failures: failures + 1,
-                at: now,
-            },
-        };
-        Self { version, state }
+    fn entry(&self, key: Key) -> Option<&Entry<P>> {
+        self.entries.iter().find(|e| e.key == key)
     }
 
-    fn ready(&self) -> Option<&P> {
-        match &self.state {
+    fn entry_mut(&mut self, key: Key) -> Option<&mut Entry<P>> {
+        self.entries.iter_mut().find(|e| e.key == key)
+    }
+
+    /// `key` is asked for, with `source`: noted as the last asked for, and taken in if it is new. A new one of which
+    /// a pass held is the same source with more after it, or with less, is of that pass's kind; and if the longer one
+    /// is ready and has (or can have) its `fs_main` built ahead, the new one waits for that instead of a build of its
+    /// own.
+    fn want(&mut self, key: Key, source: &str, can_lend: impl Fn(&P) -> bool) {
+        self.clock += 1;
+        if let Some(e) = self.entries.iter_mut().find(|e| e.key == key) {
+            e.used = self.clock;
+            e.abandoned = false;
+            self.abandon_all_but(key);
+            return;
+        }
+        let alike = |e: &Entry<P>| {
+            e.key.atlas == key.atlas
+                && e.key.history == key.history
+                && !source.is_empty()
+                && !e.source.is_empty()
+                && (e.source.starts_with(source) || source.starts_with(&*e.source))
+        };
+        let like: Vec<Key> = self.entries.iter().filter(|e| alike(e)).map(|e| e.key).collect();
+        let lends = |e: &&Entry<P>| {
+            like.contains(&e.key)
+                && e.source.len() > source.len()
+                && match (&e.state, &e.ahead) {
+                    (State::Ready(_), Ahead::Building(_) | Ahead::Ready(_)) => true,
+                    (State::Ready(p), Ahead::No) => can_lend(p),
+                    _ => false,
+                }
+        };
+        let from = self.entries.iter().filter(lends).max_by_key(|e| e.used).map(|e| e.key);
+        for e in &mut self.entries {
+            if like.contains(&e.key) {
+                e.like.push(key);
+            }
+        }
+        self.entries.push(Entry {
+            key,
+            source: Arc::from(source),
+            state: from.map_or(State::Waiting, |from| State::Borrowing { from }),
+            ahead: Ahead::No,
+            like,
+            used: self.clock,
+            abandoned: false,
+        });
+        self.abandon_all_but(key);
+    }
+
+    /// The newest pass asked for wins: of the others not of its kind, those not started yet are forgotten and those
+    /// being built are let go of as they land (`abandoned`), so passes handed over one after another never pile up
+    /// builds, and none waits behind one nobody wants any more. Passes already built stay kept (`KEPT`).
+    fn abandon_all_but(&mut self, key: Key) {
+        let like = self.entry(key).map(|e| e.like.clone()).unwrap_or_default();
+        let gone: Vec<Key> = self
+            .entries
+            .iter()
+            .filter(|e| e.key != key && !like.contains(&e.key))
+            .filter(|e| matches!(e.state, State::Waiting | State::Borrowing { .. }))
+            .map(|e| e.key)
+            .collect();
+        for e in &mut self.entries {
+            if e.key != key && !like.contains(&e.key) && matches!(e.state, State::Building { .. }) {
+                e.abandoned = true;
+            }
+        }
+        self.forget(&gone);
+    }
+
+    /// Lets go of these passes' entries altogether.
+    fn forget(&mut self, gone: &[Key]) {
+        if gone.is_empty() {
+            return;
+        }
+        self.entries.retain(|e| !gone.contains(&e.key));
+        for e in &mut self.entries {
+            e.like.retain(|k| !gone.contains(k));
+            if let State::Borrowing { from } = e.state
+                && gone.contains(&from)
+            {
+                e.state = State::Waiting;
+            }
+        }
+    }
+
+    /// Whether `key`'s build is over: built, refused, or failed in the driver (tried again later, drawn if that
+    /// works). What `render.post-ready` answers: a mod waiting on it never waits for a pass that will not come.
+    fn settled(&self, key: Key) -> bool {
+        self.entry(key).is_some_and(|e| matches!(e.state, State::Ready(_) | State::Refused | State::Failed { .. }))
+    }
+
+    fn building(&self) -> usize {
+        self.entries.iter().filter(|e| matches!(e.state, State::Building { .. })).count()
+    }
+
+    /// Whether `key`'s build is to start now, and if so after how many driver failures and with which pipelines lent
+    /// to it (the `fs_main` built ahead for a longer pass of its kind: the build is then naga's check alone). It is
+    /// new and there is room, or it failed in the driver and its next try is due, or what it waited to borrow is
+    /// ready, or will never be.
+    fn next(&self, key: Key, now: Instant, can_lend: impl Fn(&P) -> bool) -> Option<(u32, Option<P>)> {
+        let room = self.building() < BUILDS;
+        match &self.entry(key)?.state {
+            State::Waiting => room.then_some((0, None)),
+            State::Failed { failures, at } => {
+                let due = RETRY_AFTER.get(*failures as usize - 1).is_some_and(|&wait| now >= *at + wait);
+                (room && due).then_some((*failures, None))
+            }
+            State::Borrowing { from } => match self.entry(*from).map(|l| (&l.state, &l.ahead)) {
+                Some((State::Ready(_), Ahead::Ready(p))) => Some((0, Some(p.clone()))),
+                Some((State::Ready(_), Ahead::Building(_))) => None,
+                Some((State::Ready(p), Ahead::No)) if can_lend(p) => None,
+                _ => room.then_some((0, None)),
+            },
+            State::Building { .. } | State::Ready(_) | State::Refused => None,
+        }
+    }
+
+    /// A pass asked for earlier whose build can start now though no frame may ask for it any more (a mod has a pass
+    /// built ahead by giving it for a frame): one that waited for room, or for what it borrows. The last asked for
+    /// first. (One that failed in the driver is tried again only when it is asked for.)
+    fn idle_due(&self, now: Instant, can_lend: impl Fn(&P) -> bool) -> Option<Key> {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e.state, State::Waiting | State::Borrowing { .. }))
+            .filter(|e| self.next(e.key, now, &can_lend).is_some())
+            .max_by_key(|e| e.used)
+            .map(|e| e.key)
+    }
+
+    /// `key`'s build is under way.
+    fn started(&mut self, key: Key, done: Finished<P>, failures: u32) {
+        if let Some(e) = self.entry_mut(key) {
+            e.state = State::Building { done, failures };
+        }
+    }
+
+    /// `key`'s build could not start: as a driver failure.
+    fn not_started(&mut self, key: Key, failures: u32, now: Instant) {
+        if let Some(e) = self.entry_mut(key) {
+            e.state = State::Failed {
+                failures: failures + 1,
+                at: now,
+            };
+        }
+    }
+
+    /// Takes in the builds that have finished, logging each; `wait`: after waiting for that pass's (and for the one
+    /// it waits to borrow from).
+    fn poll(&mut self, now: Instant, wait: Option<Key>) {
+        let lender = wait.and_then(|k| match self.entry(k)?.state {
+            State::Borrowing { from } => Some(from),
+            _ => None,
+        });
+        let mut dropped = Vec::new();
+        for e in &mut self.entries {
+            if let State::Building { done, failures } = &e.state {
+                let got = if wait == Some(e.key) {
+                    Some(done.recv().unwrap_or_else(|_| Done::stopped()))
+                } else {
+                    match done.try_recv() {
+                        Ok(d) => Some(d),
+                        Err(mpsc::TryRecvError::Empty) => None,
+                        Err(mpsc::TryRecvError::Disconnected) => Some(Done::stopped()),
+                    }
+                };
+                if let Some(done) = got {
+                    if e.abandoned {
+                        match &done.result {
+                            Ok(_) => log::info!(
+                                "Horizon: a mod's post pass built in {} ms, no longer asked for: let go",
+                                done.took.as_millis()
+                            ),
+                            Err(Failure::Invalid(why) | Failure::Driver(why)) => {
+                                log::warn!("Horizon: a mod's post pass did not compile (no longer asked for): {why}");
+                            }
+                        }
+                        dropped.push(e.key);
+                        continue;
+                    }
+                    e.state = Self::landed(done, *failures, now);
+                }
+            }
+            if let Ahead::Building(done) = &e.ahead {
+                let got = if lender == Some(e.key) {
+                    Some(done.recv().unwrap_or_else(|_| Done::stopped()))
+                } else {
+                    match done.try_recv() {
+                        Ok(d) => Some(d),
+                        Err(mpsc::TryRecvError::Empty) => None,
+                        Err(mpsc::TryRecvError::Disconnected) => Some(Done::stopped()),
+                    }
+                };
+                e.ahead = match got {
+                    None => continue,
+                    Some(Done { result: Ok(p), took, .. }) => {
+                        log::info!(
+                            "Horizon: a mod's post pass's fs_main built ahead in {} ms (the pass without its half-size stage)",
+                            took.as_millis()
+                        );
+                        Ahead::Ready(p)
+                    }
+                    Some(Done { result: Err(Failure::Invalid(e) | Failure::Driver(e)), .. }) => {
+                        log::info!("Horizon: a mod's post pass's fs_main was not built ahead: {e}");
+                        Ahead::Failed
+                    }
+                };
+            }
+        }
+        self.forget(&dropped);
+    }
+
+    /// What became of a build that came to `done` at `now`, after `failures` driver failures; logged.
+    fn landed(done: Done<P>, failures: u32, now: Instant) -> State<P> {
+        match done.result {
+            Ok(p) => {
+                if failures > 0 {
+                    log::info!("Horizon: a mod's post pass compiled on try {}", failures + 1);
+                }
+                log::info!("Horizon: a mod's post pass built in {} ms{}", done.took.as_millis(), done.detail);
+                State::Ready(p)
+            }
+            Err(Failure::Invalid(e)) => {
+                log::warn!(
+                    "Horizon: a mod's post pass did not compile: {e}\n\
+                     The pass is skipped until the mod gives another."
+                );
+                State::Refused
+            }
+            Err(Failure::Driver(e)) => {
+                let tries = failures + 1;
+                match RETRY_AFTER.get(failures as usize) {
+                    Some(wait) => log::warn!(
+                        "Horizon: a mod's post pass did not compile/link in the driver (try {tries}): {e}\n\
+                         The pass is skipped, and tried again in {} s.",
+                        wait.as_secs()
+                    ),
+                    None => log::warn!(
+                        "Horizon: a mod's post pass did not compile/link in the driver (try {tries}): {e}\n\
+                         The pass is skipped until the mod gives another."
+                    ),
+                }
+                State::Failed {
+                    failures: tries,
+                    at: now,
+                }
+            }
+        }
+    }
+
+    /// The pass to draw when `key` is asked for: itself if it is ready, else the ready pass of its kind asked for
+    /// last (the same source with the half-size stage or without: the parameters mean the same to it), else none.
+    fn drawn(&self, key: Key) -> Option<Key> {
+        let e = self.entry(key)?;
+        if matches!(e.state, State::Ready(_)) {
+            return Some(key);
+        }
+        e.like
+            .iter()
+            .filter_map(|k| self.entry(*k))
+            .filter(|l| matches!(l.state, State::Ready(_)))
+            .max_by_key(|l| l.used)
+            .map(|l| l.key)
+    }
+
+    fn get(&self, key: Key) -> Option<&P> {
+        match &self.entry(key)?.state {
             State::Ready(p) => Some(p),
             _ => None,
         }
     }
 
-    /// The driver failures before this build (0 for a first try).
-    fn failures(built: Option<&Self>, version: u64) -> u32 {
-        match built {
-            Some(Self {
-                version: v,
-                state: State::Failed { failures, .. },
-            }) if *v == version => *failures,
-            _ => 0,
+    /// The pass whose `fs_main` is to be built ahead now, one at a time: the one a pass waits to borrow from first;
+    /// else, and only while nothing asked for is being built, the ready pass asked for last that can lend
+    /// (`can_lend`: it has a half-size stage) and has no shorter pass of its kind held already.
+    fn ahead_due(&self, can_lend: impl Fn(&P) -> bool) -> Option<Key> {
+        if self.entries.iter().any(|e| matches!(e.ahead, Ahead::Building(_))) {
+            return None;
+        }
+        let lends = |e: &Entry<P>| matches!((&e.state, &e.ahead), (State::Ready(p), Ahead::No) if can_lend(p));
+        let borrowed = self
+            .entries
+            .iter()
+            .filter_map(|e| match e.state {
+                State::Borrowing { from } => self.entry(from),
+                _ => None,
+            })
+            .find(|l| lends(l));
+        if let Some(l) = borrowed {
+            return Some(l.key);
+        }
+        if self.entries.iter().any(|e| matches!(e.state, State::Waiting | State::Building { .. })) {
+            return None;
+        }
+        let has_shorter = |e: &Entry<P>| {
+            e.like.iter().filter_map(|k| self.entry(*k)).any(|l| l.source.len() < e.source.len())
+        };
+        self.entries.iter().filter(|e| lends(e) && !has_shorter(e)).max_by_key(|e| e.used).map(|e| e.key)
+    }
+
+    /// `key`'s `fs_main` is being built ahead (none: its build could not start).
+    fn ahead_started(&mut self, key: Key, done: Option<Finished<P>>) {
+        if let Some(e) = self.entry_mut(key) {
+            e.ahead = done.map_or(Ahead::Failed, Ahead::Building);
+        }
+    }
+
+    /// Lets go of the passes least lately asked for beyond `KEPT`, but `keep` and those with a build under way.
+    fn trim(&mut self, keep: Key) {
+        while self.entries.len() > KEPT {
+            let idle = |e: &Entry<P>| {
+                e.key != keep && !matches!(e.state, State::Building { .. }) && !matches!(e.ahead, Ahead::Building(_))
+            };
+            let Some(i) = (0..self.entries.len()).filter(|&i| idle(&self.entries[i])).min_by_key(|&i| self.entries[i].used)
+            else {
+                break;
+            };
+            let gone = self.entries.swap_remove(i).key;
+            for e in &mut self.entries {
+                e.like.retain(|k| *k != gone);
+            }
         }
     }
 }
@@ -215,9 +595,8 @@ pub struct ModPost {
     layouts: [Layouts; 4],
     /// The block sprite arrays and their sampler, for a pass with the atlas (`set_atlas`).
     atlas: Option<([wgpu::TextureView; ATLAS_ARRAYS], wgpu::Sampler)>,
-    /// Whether the pass in `built` was built with the atlas, and with a history.
-    built_atlas: bool,
-    built_history: bool,
+    /// The pass this frame draws (`prepare`): the one asked for, or one of its kind standing in for it.
+    drawing: Option<Key>,
     /// The previous frame's camera and when the pass last ran (a history's reprojection and validity).
     previous: Option<([[f32; 4]; 4], [[f32; 4]; 4], [f32; 4], Instant)>,
     /// Whether the spare picture holds a frame the pass drew.
@@ -228,10 +607,12 @@ pub struct ModPost {
     /// `mod_data`, and the version of the mod's data in it (0: none, the one word 0).
     data: wgpu::Buffer,
     data_version: u64,
-    /// The source's version, and its pipelines or why it has none.
-    built: Option<Built<Pipelines>>,
+    /// The passes asked for so far: built, being built, refused.
+    passes: Passes<Pass>,
     /// Builds still to fail as the driver would (`HORIZON_DEBUG_MOD_POST_FAIL`).
     fail_builds: u32,
+    /// Whether a pass with a half-size stage has its `fs_main` built ahead (`HORIZON_MOD_POST_AHEAD=0`: not).
+    ahead: bool,
     output: Option<Output>,
     started: std::time::Instant,
     frames: u32,
@@ -359,8 +740,7 @@ impl ModPost {
             format,
             layouts: [both(false, false), both(true, false), both(false, true), both(true, true)],
             atlas: None,
-            built_atlas: false,
-            built_history: false,
+            drawing: None,
             previous: None,
             history_drawn: false,
             linear: sampler("Horizon mod post linear", wgpu::FilterMode::Linear),
@@ -368,11 +748,12 @@ impl ModPost {
             uniform,
             data: data_buffer(device, &[0]),
             data_version: 0,
-            built: None,
+            passes: Passes::new(),
             fail_builds: std::env::var("HORIZON_DEBUG_MOD_POST_FAIL")
                 .ok()
                 .and_then(|n| n.trim().parse().ok())
                 .unwrap_or(0),
+            ahead: std::env::var("HORIZON_MOD_POST_AHEAD").map_or(true, |v| v.trim() != "0"),
             output: None,
             started: std::time::Instant::now(),
             frames: 0,
@@ -414,9 +795,30 @@ impl ModPost {
         self.atlas = Some((views, sampler.clone()));
     }
 
-    /// Compile `source` (without the prelude) if `version` is new, or if it failed in the driver and its next try
-    /// is due; with the atlas's bindings when `atlas` (the mod has capability `atlas`). True when the pass can run;
-    /// while it cannot, the frame is drawn without it.
+    /// Whether `version` of a source (with the atlas's bindings, with a history) is built: `prepare` would draw that
+    /// pass itself, not one standing in for it.
+    pub fn ready(&self, version: u64, atlas: bool, history: bool) -> bool {
+        let key = Key {
+            version,
+            atlas,
+            history,
+        };
+        self.passes.get(key).is_some()
+    }
+
+    /// Whether `version`'s build is over, whatever came of it (`Passes::settled`): what `render.post-ready` answers.
+    pub fn settled(&self, version: u64, atlas: bool, history: bool) -> bool {
+        self.passes.settled(Key {
+            version,
+            atlas,
+            history,
+        })
+    }
+
+    /// Has `source` (without the prelude) built if `version` is new, or if it failed in the driver and its next try
+    /// is due, on a thread of its own; with the atlas's bindings when `atlas` (the mod has capability `atlas`). True
+    /// when there is a pass to draw: this one, or while it is not ready one of its kind that is (`Passes::drawn`).
+    /// While there is none the frame is drawn without it. Only on macOS does the frame wait for the build.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -425,9 +827,11 @@ impl ModPost {
         atlas: bool,
         history: bool,
     ) -> bool {
-        self.prepare_at(device, version, source, atlas, history, Instant::now())
+        let wait = cfg!(target_os = "macos");
+        self.prepare_at(device, version, source, atlas, history, wait, Instant::now())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prepare_at(
         &mut self,
         device: &wgpu::Device,
@@ -435,141 +839,200 @@ impl ModPost {
         source: &str,
         atlas: bool,
         history: bool,
+        wait: bool,
         now: Instant,
     ) -> bool {
+        self.drawing = None;
         if atlas && self.atlas.is_none() {
+            self.tend_at(device, now);
             return false;
         }
-        // (the same source with the atlas or without is another pass: other layouts)
-        if atlas != self.built_atlas || history != self.built_history {
-            self.built = None;
-            self.built_atlas = atlas;
-            self.built_history = history;
-        }
-        if Built::due(self.built.as_ref(), version, now) {
-            let before = Built::failures(self.built.as_ref(), version);
-            let full = format!("{PRELUDE}\n{source}");
-            let result = validate(&full)
-                .map_err(Failure::Invalid)
-                .and_then(|stages| self.pipelines(device, &full, stages, atlas, history));
-            match &result {
-                Ok(_) if before > 0 => {
-                    log::info!("Horizon: a mod's post pass compiled on try {}", before + 1);
-                }
-                Ok(_) => {}
-                Err(Failure::Invalid(e)) => log::warn!(
-                    "Horizon: a mod's post pass did not compile: {e}\n\
-                     The pass is skipped until the mod gives another."
-                ),
-                Err(Failure::Driver(e)) => {
-                    let tries = before + 1;
-                    match RETRY_AFTER.get(before as usize) {
-                        Some(wait) => log::warn!(
-                            "Horizon: a mod's post pass did not compile/link in the driver (try {tries}): {e}\n\
-                             The pass is skipped, and tried again in {} s.",
-                            wait.as_secs()
-                        ),
-                        None => log::warn!(
-                            "Horizon: a mod's post pass did not compile/link in the driver (try {tries}): {e}\n\
-                             The pass is skipped until the mod gives another."
-                        ),
+        let key = Key {
+            version,
+            atlas,
+            history,
+        };
+        let lends = |p: &Pass| p.module.is_some();
+        self.passes.want(key, source, lends);
+        // (a frame that waits: for the build; or for what the pass borrows, then for naga's check of it)
+        for _ in 0..4 {
+            self.passes.poll(now, wait.then_some(key));
+            self.build_ahead(device);
+            match self.passes.next(key, now, lends) {
+                Some((failures, lend)) => self.start(device, key, failures, lend, now),
+                None => {
+                    let under_way = self.passes.entry(key).is_some_and(|e| {
+                        matches!(e.state, State::Building { .. } | State::Borrowing { .. })
+                    });
+                    if !under_way {
+                        break;
                     }
                 }
             }
-            self.built = Some(Built::after(self.built.take(), version, result, now));
+            if !wait {
+                break;
+            }
         }
-        self.built.as_ref().is_some_and(|b| b.ready().is_some())
+        self.start_idle(device, now);
+        self.forget_modules();
+        self.passes.trim(key);
+        self.drawing = self.passes.drawn(key);
+        self.drawing.is_some()
     }
 
-    /// The pass's pipelines, made under error scopes for every kind of error: a pass whose bindings do not match the
-    /// layout, or one the driver fails to compile, is an error to log, not a device fault (with no scope wgpu's
-    /// default handler panics, which ends the game).
-    fn pipelines(
+    /// Starts the builds of the passes asked for on earlier frames that could not start then (`Passes::idle_due`).
+    fn start_idle(&mut self, device: &wgpu::Device, now: Instant) {
+        let lends = |p: &Pass| p.module.is_some();
+        while let Some(key) = self.passes.idle_due(now, lends) {
+            let Some((failures, lend)) = self.passes.next(key, now, lends) else {
+                break;
+            };
+            self.start(device, key, failures, lend, now);
+        }
+    }
+
+    /// A frame without a pass: the builds under way are taken in (and logged) all the same, and what is due is
+    /// started: an `fs_main` to be built ahead, a pass asked for earlier that waited for room.
+    pub fn tend(&mut self, device: &wgpu::Device) {
+        self.tend_at(device, Instant::now());
+    }
+
+    fn tend_at(&mut self, device: &wgpu::Device, now: Instant) {
+        self.passes.poll(now, None);
+        self.build_ahead(device);
+        self.start_idle(device, now);
+        self.forget_modules();
+    }
+
+    /// A pass whose `fs_main` was built ahead, or could not be, has no more use for its module.
+    fn forget_modules(&mut self) {
+        for e in &mut self.passes.entries {
+            if matches!(e.ahead, Ahead::Ready(_) | Ahead::Failed)
+                && let State::Ready(p) = &mut e.state
+            {
+                p.module = None;
+            }
+        }
+    }
+
+    /// Starts `key`'s build on a thread of its own: naga's check of the source, then its pipelines; or, with `lend`
+    /// (the `fs_main` built ahead for the same source with a half-size stage after it), the check alone, if it finds
+    /// no stage in this one.
+    fn start(
         &mut self,
         device: &wgpu::Device,
-        source: &str,
-        stages: Stages,
-        atlas: bool,
-        history: bool,
-    ) -> Result<Pipelines, Failure> {
-        let layouts = &self.layouts[usize::from(atlas) + 2 * usize::from(history)];
-        // popped in the reverse order
-        let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Horizon mod post"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let target = |format| {
-            Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })
+        key: Key,
+        failures: u32,
+        lend: Option<Pass>,
+        now: Instant,
+    ) {
+        let Some(source) = self.passes.entry(key).map(|e| e.source.clone()) else {
+            return;
         };
-        let pipeline = |layout, entry, targets: &[Option<wgpu::ColorTargetState>]| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("Horizon mod post"),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("horizon_mod_post_vertex"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: Default::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets,
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let pipelines = match stages {
-            Stages::Whole => Pipelines::Whole(pipeline(
-                &layouts.pipeline_layout,
-                "fs_main",
-                &[target(self.format)],
-            )),
-            Stages::Split { extra } => Pipelines::Split {
-                half: pipeline(
-                    &layouts.pipeline_layout,
-                    "fs_half",
-                    &[target(HALF_FORMAT), target(HALF_FORMAT).filter(|_| extra)],
-                ),
-                join: pipeline(
-                    &layouts.join_pipeline_layout,
-                    "fs_join",
-                    &[target(self.format)],
-                ),
-                extra,
-            },
-        };
-        let validation = pollster::block_on(validation.pop());
-        let internal = pollster::block_on(internal.pop());
-        let out_of_memory = pollster::block_on(out_of_memory.pop());
-        if let Some(failure) = Failure::caught(validation, internal, out_of_memory) {
-            return Err(failure);
-        }
-        if self.fail_builds > 0 {
+        let fail = lend.is_none() && self.fail_builds > 0;
+        if fail {
             self.fail_builds -= 1;
-            return Err(Failure::Driver(
-                "HORIZON_DEBUG_MOD_POST_FAIL: a driver failure, as on Metal: \
-                 Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED"
-                    .into(),
-            ));
         }
-        Ok(pipelines)
+        let layouts = &self.layouts[usize::from(key.atlas) + 2 * usize::from(key.history)];
+        let (whole, join) = (
+            layouts.pipeline_layout.clone(),
+            layouts.join_pipeline_layout.clone(),
+        );
+        let (device, format, keep_module) = (device.clone(), self.format, self.ahead);
+        let lent = lend.is_some();
+        let (send, done) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("mod post pass".into())
+            .stack_size(BUILD_STACK)
+            .spawn(move || {
+                // (behind the frames and the ticks: neither waits for this)
+                horizon_threads::behind_server();
+                let started = Instant::now();
+                let full = format!("{PRELUDE}\n{source}");
+                let mut detail = String::new();
+                let result = validate(&full)
+                    .map_err(Failure::Invalid)
+                    .and_then(|stages| {
+                        let checked = started.elapsed();
+                        match (stages, lend) {
+                            (Stages::Whole, Some(pass)) => {
+                                detail = " (naga's check alone: its fs_main was built ahead)".into();
+                                Ok(pass)
+                            }
+                            _ => build(
+                                &device,
+                                [&whole, &join],
+                                format,
+                                &full,
+                                stages,
+                                keep_module,
+                                fail,
+                                checked,
+                                &mut detail,
+                            ),
+                        }
+                    });
+                let _ = send.send(Done {
+                    result,
+                    took: started.elapsed(),
+                    detail,
+                });
+            });
+        match thread {
+            Ok(_) => {
+                if !lent {
+                    log::info!(
+                        "Horizon: a mod's post pass is being built ({} KiB; the frames go on without it)",
+                        self.passes.entry(key).map_or(0, |e| e.source.len() >> 10)
+                    );
+                }
+                self.passes.started(key, done, failures);
+            }
+            Err(e) => {
+                log::warn!("Horizon: a mod's post pass was not built: {e}");
+                self.passes.not_started(key, failures, now);
+            }
+        }
     }
 
-    /// Draw the pass over the world's `color` and `depth` (`size` pixels), and return its picture. Call after
-    /// `prepare` said it can run.
+    /// Starts the build of the `fs_main` due to be built ahead (`Passes::ahead_due`), if any, on a thread of its own.
+    fn build_ahead(&mut self, device: &wgpu::Device) {
+        if !self.ahead {
+            return;
+        }
+        let Some(key) = self.passes.ahead_due(|p: &Pass| p.module.is_some()) else {
+            return;
+        };
+        let Some(module) = self.passes.get(key).and_then(|p| p.module.clone()) else {
+            return;
+        };
+        let layouts = &self.layouts[usize::from(key.atlas) + 2 * usize::from(key.history)];
+        let (device, whole, format) = (device.clone(), layouts.pipeline_layout.clone(), self.format);
+        let (send, done) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("mod post pass ahead".into())
+            .stack_size(BUILD_STACK)
+            .spawn(move || {
+                horizon_threads::behind_server();
+                let started = Instant::now();
+                let result = scoped(&device, || {
+                    pipeline(&device, &module, &whole, "fs_main", &[target(format)])
+                })
+                .map(|p| Pass {
+                    pipelines: Pipelines::Whole(p),
+                    module: None,
+                });
+                let _ = send.send(Done {
+                    result,
+                    took: started.elapsed(),
+                    detail: String::new(),
+                });
+            });
+        self.passes.ahead_started(key, thread.is_ok().then_some(done));
+    }
+
+    /// Draw the pass `prepare` found to draw over the world's `color` and `depth` (`size` pixels), and return its
+    /// picture. Call after `prepare` said there is one.
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
@@ -592,7 +1055,12 @@ impl ModPost {
             self.history_drawn = false;
         }
         let now = Instant::now();
-        if self.built_history {
+        let drawing = self.drawing.unwrap_or(Key {
+            version: 0,
+            atlas: false,
+            history: false,
+        });
+        if drawing.history {
             let output = self.output.as_mut().expect("made above");
             // (the picture drawn last frame becomes the history, and the other is drawn into)
             let spare = output
@@ -613,10 +1081,8 @@ impl ModPost {
             self.history_drawn = true;
         }
         self.previous = Some((frame.view, frame.projection, frame.camera_position, now));
-        let split = matches!(
-            self.built.as_ref().and_then(Built::ready),
-            Some(Pipelines::Split { .. })
-        );
+        let pipelines = self.passes.get(drawing).map(|p| &p.pipelines);
+        let split = matches!(pipelines, Some(Pipelines::Split { .. }));
         let output = self.output.as_mut().expect("made above");
         if split && output.half.is_none() {
             // (half the width and height, rounded up: each of its pixels stands for two by two of the world's)
@@ -659,9 +1125,8 @@ impl ModPost {
                 resource: self.data.as_entire_binding(),
             },
         ];
-        let layouts =
-            &self.layouts[usize::from(self.built_atlas) + 2 * usize::from(self.built_history)];
-        if self.built_history
+        let layouts = &self.layouts[usize::from(drawing.atlas) + 2 * usize::from(drawing.history)];
+        if drawing.history
             && let Some(spare) = &output.spare
         {
             entries.push(wgpu::BindGroupEntry {
@@ -669,7 +1134,7 @@ impl ModPost {
                 resource: wgpu::BindingResource::TextureView(spare),
             });
         }
-        if self.built_atlas
+        if drawing.atlas
             && let Some((arrays, sampler)) = &self.atlas
         {
             let bindings = std::iter::once(ATLAS_ARRAY).chain(ATLAS_MORE);
@@ -718,7 +1183,7 @@ impl ModPost {
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         };
-        match self.built.as_ref().and_then(Built::ready) {
+        match pipelines {
             Some(Pipelines::Whole(pipeline)) => {
                 draw(encoder, &[Some(&output.view)], pipeline, &group);
             }
@@ -751,6 +1216,134 @@ impl ModPost {
         }
         &output.view
     }
+}
+
+fn target(format: wgpu::TextureFormat) -> Option<wgpu::ColorTargetState> {
+    Some(wgpu::ColorTargetState {
+        format,
+        blend: None,
+        write_mask: wgpu::ColorWrites::ALL,
+    })
+}
+
+/// The pipeline of a pass's fragment entry point `entry`, drawing into `targets`.
+fn pipeline(
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    entry: &str,
+    targets: &[Option<wgpu::ColorTargetState>],
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Horizon mod post"),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("horizon_mod_post_vertex"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// What `make` makes on the device, under error scopes for every kind of error: a pass whose bindings do not match
+/// the layout, or one the driver fails to compile, is an error to log, not a device fault (with no scope wgpu's
+/// default handler panics, which ends the game). The scopes are the calling thread's own (wgpu keeps them by thread),
+/// so each thread of a build has its own.
+pub(super) fn scoped<T>(device: &wgpu::Device, make: impl FnOnce() -> T) -> Result<T, Failure> {
+    // popped in the reverse order
+    let out_of_memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let made = make();
+    let validation = pollster::block_on(validation.pop());
+    let internal = pollster::block_on(internal.pop());
+    let out_of_memory = pollster::block_on(out_of_memory.pop());
+    match Failure::caught(validation, internal, out_of_memory) {
+        Some(failure) => Err(failure),
+        None => Ok(made),
+    }
+}
+
+/// A pass's module and pipelines from its whole `source` (the prelude included), on the calling thread: a build's
+/// own. The two pipelines of a half-size stage are made at once, `fs_half` on one more thread: the driver's work on
+/// each is most of a big pass's build. `layouts`: the whole pass's (and the half-size stage's) and the join's.
+/// `detail` is given what took how long, for the log.
+#[allow(clippy::too_many_arguments)]
+fn build(
+    device: &wgpu::Device,
+    [whole, join]: [&wgpu::PipelineLayout; 2],
+    format: wgpu::TextureFormat,
+    source: &str,
+    stages: Stages,
+    keep_module: bool,
+    fail: bool,
+    checked: Duration,
+    detail: &mut String,
+) -> Result<Pass, Failure> {
+    let at = Instant::now();
+    let module = scoped(device, || {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Horizon mod post"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        })
+    })?;
+    let naga = (checked + at.elapsed()).as_millis();
+    let timed = |entry: &str, layout: &wgpu::PipelineLayout, targets: &[Option<wgpu::ColorTargetState>]| {
+        let at = Instant::now();
+        scoped(device, || pipeline(device, &module, layout, entry, targets)).map(|p| (p, at.elapsed().as_millis()))
+    };
+    let pipelines = match stages {
+        Stages::Whole => {
+            let (main, took) = timed("fs_main", whole, &[target(format)])?;
+            *detail = format!(" (naga {naga} ms, fs_main {took} ms)");
+            Pipelines::Whole(main)
+        }
+        Stages::Split { extra } => {
+            let half_targets = [target(HALF_FORMAT), target(HALF_FORMAT).filter(|_| extra)];
+            let (half, joined) = std::thread::scope(|s| {
+                let half = std::thread::Builder::new()
+                    .name("mod post pass half".into())
+                    .stack_size(BUILD_STACK)
+                    .spawn_scoped(s, || {
+                        horizon_threads::behind_server();
+                        timed("fs_half", whole, &half_targets)
+                    });
+                let joined = timed("fs_join", join, &[target(format)]);
+                let half = match half {
+                    Ok(half) => half
+                        .join()
+                        .unwrap_or_else(|_| Err(Failure::Driver("its build stopped".into()))),
+                    // (no thread to be had: here, after the other)
+                    Err(_) => timed("fs_half", whole, &half_targets),
+                };
+                (half, joined)
+            });
+            let ((half, half_took), (join, join_took)) = (half?, joined?);
+            *detail = format!(" (naga {naga} ms, fs_half {half_took} ms beside fs_join {join_took} ms)");
+            Pipelines::Split { half, join, extra }
+        }
+    };
+    if fail {
+        return Err(Failure::Driver(
+            "HORIZON_DEBUG_MOD_POST_FAIL: a driver failure, as on Metal: \
+             Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED"
+                .into(),
+        ));
+    }
+    let module = (keep_module && matches!(stages, Stages::Split { .. })).then_some(module);
+    Ok(Pass { pipelines, module })
 }
 
 /// A picture a pass draws into and a later one reads.
@@ -923,37 +1516,292 @@ mod tests {
         );
     }
 
+    fn key(version: u64) -> Key {
+        Key {
+            version,
+            atlas: false,
+            history: false,
+        }
+    }
+
+    fn done<P>(result: Result<P, Failure>) -> Done<P> {
+        Done {
+            result,
+            took: Duration::from_millis(7),
+            detail: String::new(),
+        }
+    }
+
+    /// A build that has ended, as its thread would send it.
+    fn sent<P>(result: Result<P, Failure>) -> Finished<P> {
+        let (send, finished) = mpsc::channel();
+        send.send(done(result)).unwrap();
+        finished
+    }
+
+    fn never<P>(_: &P) -> bool {
+        false
+    }
+
+    impl ModPost {
+        /// Whether the pass asked for last was refused.
+        fn refused(&self) -> bool {
+            let last = self.passes.entries.iter().max_by_key(|e| e.used);
+            last.is_some_and(|e| matches!(e.state, State::Refused))
+        }
+    }
+
     #[test]
     fn a_driver_failure_is_tried_again_twice_an_invalid_pass_never() {
         let t0 = Instant::now();
-        let driver = || Err(Failure::Driver("XPC_ERROR_CONNECTION_INTERRUPTED".into()));
+        let driver = || sent::<u8>(Err(Failure::Driver("XPC_ERROR_CONNECTION_INTERRUPTED".into())));
+        let hour = Duration::from_secs(3600);
+        let mut passes = Passes::<u8>::new();
         // a new source is due; a driver failure is tried again 5 s later, then 30 s after that, then not
-        assert!(Built::<()>::due(None, 1, t0));
-        let b = Built::after(None, 1, driver(), t0);
-        assert!(b.ready().is_none());
-        assert!(!Built::due(Some(&b), 1, t0 + Duration::from_secs(4)));
+        passes.want(key(1), "one", never);
+        assert_eq!(passes.next(key(1), t0, never), Some((0, None)));
+        passes.started(key(1), driver(), 0);
+        assert!(passes.next(key(1), t0, never).is_none());
+        passes.poll(t0, None);
+        assert!(passes.drawn(key(1)).is_none());
+        assert!(passes.next(key(1), t0 + Duration::from_secs(4), never).is_none());
         let t1 = t0 + RETRY_AFTER[0];
-        assert!(Built::due(Some(&b), 1, t1));
-        let b = Built::after(Some(b), 1, driver(), t1);
-        assert_eq!(Built::failures(Some(&b), 1), 2);
-        assert!(!Built::due(Some(&b), 1, t1 + RETRY_AFTER[0]));
+        assert_eq!(passes.next(key(1), t1, never), Some((1, None)));
+        passes.started(key(1), driver(), 1);
+        passes.poll(t1, None);
+        assert!(passes.next(key(1), t1 + RETRY_AFTER[0], never).is_none());
         let t2 = t1 + RETRY_AFTER[1];
-        assert!(Built::due(Some(&b), 1, t2));
-        let b = Built::after(Some(b), 1, driver(), t2);
-        assert!(!Built::due(Some(&b), 1, t2 + Duration::from_secs(3600)));
+        assert_eq!(passes.next(key(1), t2, never), Some((2, None)));
+        passes.started(key(1), driver(), 2);
+        passes.poll(t2, None);
+        assert!(passes.next(key(1), t2 + hour, never).is_none());
         // ... until the mod gives another source, which starts afresh
-        assert!(Built::due(Some(&b), 2, t2));
-        assert_eq!(Built::failures(Some(&b), 2), 0);
-        let b = Built::after(Some(b), 2, driver(), t2);
-        assert_eq!(Built::failures(Some(&b), 2), 1);
+        passes.want(key(2), "two", never);
+        assert_eq!(passes.next(key(2), t2, never), Some((0, None)));
+        passes.started(key(2), driver(), 0);
+        passes.poll(t2, None);
         // a retry that works is ready and stays built
-        let b = Built::after(Some(b), 2, Ok(()), t2 + RETRY_AFTER[0]);
-        assert!(b.ready().is_some());
-        assert!(!Built::due(Some(&b), 2, t2 + Duration::from_secs(3600)));
+        let t3 = t2 + RETRY_AFTER[0];
+        assert_eq!(passes.next(key(2), t3, never), Some((1, None)));
+        passes.started(key(2), sent(Ok(9)), 1);
+        passes.poll(t3, None);
+        assert_eq!(passes.get(key(2)), Some(&9));
+        assert!(passes.next(key(2), t3 + hour, never).is_none());
         // an invalid source is not tried again
-        let b = Built::<()>::after(Some(b), 3, Err(Failure::Invalid("no fs_main".into())), t2);
-        assert!(b.ready().is_none());
-        assert!(!Built::due(Some(&b), 3, t2 + Duration::from_secs(3600)));
+        passes.want(key(3), "three", never);
+        passes.started(key(3), sent(Err(Failure::Invalid("no fs_main".into()))), 0);
+        passes.poll(t3, None);
+        assert!(passes.drawn(key(3)).is_none());
+        assert!(passes.next(key(3), t3 + hour, never).is_none());
+        // a build whose thread went without a word is a driver failure
+        passes.want(key(4), "four", never);
+        passes.started(key(4), mpsc::channel().1, 0);
+        passes.poll(t3, None);
+        assert!(passes.next(key(4), t3, never).is_none());
+        assert_eq!(passes.next(key(4), t3 + RETRY_AFTER[0], never), Some((1, None)));
+    }
+
+    /// No frame waits for a build: a pass being built is not drawn, one asked for meanwhile is built beside it and
+    /// drawn as soon as it is ready, and what was asked for before is kept when its build ends.
+    #[test]
+    fn a_pass_being_built_is_not_drawn_and_the_newest_asked_for_wins() {
+        let now = Instant::now();
+        let mut passes = Passes::<u8>::new();
+        let (first, first_done) = mpsc::channel();
+        passes.want(key(1), "fn a", never);
+        assert!(passes.next(key(1), now, never).is_some());
+        passes.started(key(1), first_done, 0);
+        passes.poll(now, None);
+        assert!(passes.drawn(key(1)).is_none(), "still being built");
+        assert!(!passes.settled(key(1)), "post-ready: not yet");
+        // a newer pass handed over: built at once beside the first, which is let go of as it lands
+        passes.want(key(2), "fn b", never);
+        assert!(passes.next(key(2), now, never).is_some());
+        passes.started(key(2), sent(Ok(2)), 0);
+        passes.poll(now, None);
+        assert_eq!(passes.drawn(key(2)), Some(key(2)));
+        assert!(passes.settled(key(2)));
+        assert!(passes.drawn(key(1)).is_none(), "another pass never stands in");
+        first.send(done(Ok(1))).unwrap();
+        passes.poll(now, None);
+        assert!(passes.entry(key(1)).is_none(), "an abandoned build is dropped when it lands");
+        // asked for again it is built again (the driver's cache has it by then)
+        passes.want(key(1), "fn a", never);
+        assert!(passes.next(key(1), now, never).is_some());
+        passes.started(key(1), sent(Ok(1)), 0);
+        passes.poll(now, None);
+        assert_eq!(passes.drawn(key(1)), Some(key(1)));
+        // a pass built and then left stays kept: going back to it costs nothing
+        passes.want(key(2), "fn b", never);
+        assert!(passes.next(key(2), now, never).is_none());
+        assert_eq!(passes.drawn(key(2)), Some(key(2)));
+        // asked for again while its abandoned build is still under way: that build is taken back, not doubled
+        let (again, again_done) = mpsc::channel();
+        passes.want(key(4), "fn d", never);
+        passes.started(key(4), again_done, 0);
+        passes.want(key(2), "fn b", never);
+        assert!(passes.entry(key(4)).unwrap().abandoned);
+        passes.want(key(4), "fn d", never);
+        assert!(!passes.entry(key(4)).unwrap().abandoned);
+        assert!(passes.next(key(4), now, never).is_none(), "one build of it");
+        again.send(done(Ok(4))).unwrap();
+        passes.poll(now, None);
+        assert_eq!(passes.drawn(key(4)), Some(key(4)));
+        // one refused leaves the others as they were, and is settled: a mod waiting on it stops waiting
+        passes.want(key(3), "fn c", never);
+        passes.started(key(3), sent(Err(Failure::Invalid("broken".into()))), 0);
+        passes.poll(now, None);
+        assert!(passes.drawn(key(3)).is_none());
+        assert!(passes.settled(key(3)));
+        assert_eq!((passes.get(key(1)), passes.get(key(2))), (Some(&1), Some(&2)));
+        // passes handed over one after another: no more than BUILDS threads, and none of the abandoned ones' waits
+        let mut held = Vec::new();
+        for v in 10..10 + BUILDS as u64 {
+            let (send, finished) = mpsc::channel();
+            passes.want(key(v), &format!("fn p{v}"), never);
+            assert!(passes.next(key(v), now, never).is_some());
+            passes.started(key(v), finished, 0);
+            held.push(send);
+        }
+        passes.want(key(98), "fn skipped", never);
+        assert!(passes.next(key(98), now, never).is_none(), "no room");
+        passes.want(key(99), "fn late", never);
+        assert!(passes.entry(key(98)).is_none(), "one never started is forgotten once a newer one is asked for");
+        assert!(passes.next(key(99), now, never).is_none(), "no room");
+        assert_eq!(passes.idle_due(now, never), None);
+        held.pop().unwrap().send(done(Ok(0))).unwrap();
+        passes.poll(now, None);
+        assert_eq!(passes.building(), BUILDS - 1);
+        assert!(passes.next(key(99), now, never).is_some());
+        // (and it is built then even if no frame asks for it again)
+        assert_eq!(passes.idle_due(now, never), Some(key(99)));
+        // the rest land and are dropped: nothing is held for them
+        for send in held {
+            send.send(done(Ok(0))).unwrap();
+        }
+        passes.poll(now, None);
+        assert_eq!(passes.building(), 0);
+        assert!((10..10 + BUILDS as u64 - 1).all(|v| passes.entry(key(v)).is_none()));
+    }
+
+    #[test]
+    fn swapping_passes_back_and_forth_holds_no_more_than_it_keeps() {
+        let now = Instant::now();
+        let mut passes = Passes::<Vec<u8>>::new();
+        // (a hundred passes, each asked for, some built, some abandoned while building, again and again)
+        let mut held: Vec<(Key, mpsc::Sender<Done<Vec<u8>>>)> = Vec::new();
+        for round in 0..2000u64 {
+            let k = key(round % 100);
+            passes.want(k, &format!("fn p{}", round % 100), |_| false);
+            if passes.next(k, now, |_| false).is_some() {
+                let (send, finished) = mpsc::channel();
+                passes.started(k, finished, 0);
+                held.push((k, send));
+            }
+            // builds land in any order, a few frames on
+            if round % 3 == 0 && !held.is_empty() {
+                let (_, send) = held.remove(0);
+                let _ = send.send(done(Ok(vec![0; 1024])));
+            }
+            passes.poll(now, None);
+            passes.trim(k);
+            assert!(passes.building() <= BUILDS);
+            assert!(passes.entries.len() <= KEPT + BUILDS + 1, "{} entries", passes.entries.len());
+        }
+    }
+
+    /// A source and the same with a half-size stage after it are one pass at two qualities: either stands in for the
+    /// other while it is not ready, and the one without the stage takes the `fs_main` the other had built ahead.
+    #[test]
+    fn the_same_pass_without_its_stage_stands_in_and_borrows_the_fs_main_built_ahead() {
+        let now = Instant::now();
+        // (1: a pass with a half-size stage, which can have its fs_main built ahead)
+        let lends = |p: &u8| *p == 1;
+        let (full, fast) = ("fn fs_main", "fn fs_main\nfn fs_half");
+        let mut passes = Passes::<u8>::new();
+        passes.want(key(1), fast, lends);
+        passes.started(key(1), sent(Ok(1)), 0);
+        passes.poll(now, None);
+        // its fs_main is built ahead once nothing asked for is being built, one at a time
+        assert_eq!(passes.ahead_due(lends), Some(key(1)));
+        let (ahead, ahead_done) = mpsc::channel();
+        passes.ahead_started(key(1), Some(ahead_done));
+        assert_eq!(passes.ahead_due(lends), None);
+        // the pass without the stage, asked for while that is under way, waits for it; the other is drawn meanwhile
+        passes.want(key(2), full, lends);
+        assert!(passes.next(key(2), now, lends).is_none());
+        assert_eq!(passes.drawn(key(2)), Some(key(1)));
+        ahead.send(done(Ok(7))).unwrap();
+        passes.poll(now, None);
+        // ... then takes it: its build is the check alone
+        assert_eq!(passes.next(key(2), now, lends), Some((0, Some(7))));
+        passes.started(key(2), sent(Ok(7)), 0);
+        passes.poll(now, None);
+        assert_eq!(passes.drawn(key(2)), Some(key(2)));
+        // and back: nothing to build
+        passes.want(key(1), fast, lends);
+        assert!(passes.next(key(1), now, lends).is_none());
+        assert_eq!(passes.drawn(key(1)), Some(key(1)));
+
+        // the other way round the pass with the stage is built as any pass, the other drawn meanwhile, and no
+        // fs_main is built ahead: the other pass is it
+        let mut passes = Passes::<u8>::new();
+        passes.want(key(2), full, lends);
+        passes.started(key(2), sent(Ok(0)), 0);
+        passes.poll(now, None);
+        assert_eq!(passes.ahead_due(lends), None);
+        passes.want(key(1), fast, lends);
+        assert_eq!(passes.next(key(1), now, lends), Some((0, None)));
+        let (send, finished) = mpsc::channel();
+        passes.started(key(1), finished, 0);
+        assert_eq!(passes.drawn(key(1)), Some(key(2)));
+        send.send(done(Ok(1))).unwrap();
+        passes.poll(now, None);
+        assert_eq!(passes.drawn(key(1)), Some(key(1)));
+        assert_eq!(passes.ahead_due(lends), None);
+        // the same source for other bindings is another pass
+        let other = Key {
+            atlas: true,
+            ..key(3)
+        };
+        passes.want(other, full, lends);
+        assert!(passes.drawn(other).is_none());
+
+        // a pass waiting to borrow has the fs_main built at once, whatever else is being built; if that fails, it
+        // is built as any pass
+        let mut passes = Passes::<u8>::new();
+        passes.want(key(1), fast, lends);
+        passes.started(key(1), sent(Ok(1)), 0);
+        passes.poll(now, None);
+        passes.want(key(5), "fn another", lends);
+        passes.started(key(5), mpsc::channel().1, 0);
+        assert_eq!(passes.ahead_due(lends), None, "behind what is asked for");
+        passes.want(key(2), full, lends);
+        assert!(passes.next(key(2), now, lends).is_none());
+        assert_eq!(passes.ahead_due(lends), Some(key(1)));
+        passes.ahead_started(key(1), Some(sent(Err(Failure::Driver("no".into())))));
+        passes.poll(now, None);
+        assert_eq!(passes.next(key(2), now, lends), Some((0, None)));
+    }
+
+    #[test]
+    fn the_passes_least_lately_asked_for_go_first() {
+        let now = Instant::now();
+        let mut passes = Passes::<u64>::new();
+        for v in 0..KEPT as u64 + 5 {
+            passes.want(key(v), &format!("// {v}\n"), never);
+            passes.started(key(v), sent(Ok(v)), 0);
+            passes.poll(now, None);
+            passes.trim(key(v));
+        }
+        assert_eq!(passes.entries.len(), KEPT);
+        assert!(passes.get(key(0)).is_none() && passes.get(key(4)).is_none());
+        assert_eq!(passes.get(key(5)), Some(&5));
+        // asked for again, the oldest is the last to go
+        passes.want(key(5), "// 5\n", never);
+        passes.want(key(100), "// 100\n", never);
+        passes.trim(key(100));
+        assert!(passes.get(key(5)).is_some() && passes.get(key(6)).is_none());
     }
 
     #[test]
@@ -1010,37 +1858,125 @@ mod tests {
         post.fail_builds = 0;
         let plain = "@fragment fn fs_main(in: StageIn) -> @location(0) vec4<f32> {\n    \
             return textureSampleLevel(scene_color, linear_sampler, in.uv, 0.0);\n}\n";
-        assert!(post.prepare(&device, 1, plain, false, false));
+        assert!(post.prepare_at(&device, 1, plain, false, false, true, Instant::now()));
         // binding 6 is only in the join's layout
         let unbound = SPLIT.replace(
             "return textureSampleLevel(scene_color, linear_sampler, in.uv, 0.0);",
             "return textureLoad(half_picture, vec2<i32>(0), 0);",
         );
         validate(&format!("{PRELUDE}\n{unbound}")).unwrap();
-        assert!(!post.prepare(&device, 2, &unbound, false, false));
-        assert!(matches!(post.built.as_ref().unwrap().state, State::Refused));
-        assert!(!post.prepare_at(
-            &device,
-            2,
-            &unbound,
-            false,
-            false,
-            Instant::now() + Duration::from_secs(60)
-        ));
-        // the driver fails twice, then builds
+        assert!(!post.prepare_at(&device, 2, &unbound, false, false, true, Instant::now()));
+        assert!(post.refused());
+        assert!(!post.prepare_at(&device, 2, &unbound, false, false, true, Instant::now() + Duration::from_secs(60)));
+        // the driver fails twice, then builds (another source than the first: that one would stand in for it)
         post.fail_builds = 2;
+        let plain = &format!("// again\n{plain}");
         let t0 = Instant::now();
-        assert!(!post.prepare_at(&device, 3, plain, false, false, t0));
+        assert!(!post.prepare_at(&device, 3, plain, false, false, true, t0));
         assert_eq!(post.fail_builds, 1);
-        assert!(!post.prepare_at(&device, 3, plain, false, false, t0 + Duration::from_secs(1)));
+        assert!(!post.prepare_at(&device, 3, plain, false, false, true, t0 + Duration::from_secs(1)));
         assert_eq!(
             post.fail_builds, 1,
             "not tried again before its retry is due"
         );
         let t1 = t0 + RETRY_AFTER[0];
-        assert!(!post.prepare_at(&device, 3, plain, false, false, t1));
+        assert!(!post.prepare_at(&device, 3, plain, false, false, true, t1));
         assert_eq!(post.fail_builds, 0);
-        assert!(post.prepare_at(&device, 3, plain, false, false, t1 + RETRY_AFTER[1]));
+        assert!(post.prepare_at(&device, 3, plain, false, false, true, t1 + RETRY_AFTER[1]));
+    }
+
+    /// With a real device: no frame waits for a build. A pass asked for is not there on that frame and is some frames
+    /// on; one with a half-size stage then has its `fs_main` built ahead, in frames without the pass too; and the same
+    /// source without the stage has the other stand in for it at once, and is itself there after naga's check alone.
+    #[test]
+    fn a_pass_is_built_off_the_frame_and_its_fs_main_ahead() {
+        let Some(device) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut post = ModPost::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        post.fail_builds = 0;
+        post.ahead = true;
+        let stage = "@fragment fn fs_half(in: StageIn) -> @location(0) vec4<f32> {\n    \
+            return vec4<f32>(in.uv, 0.0, 1.0);\n}\n\
+            @fragment fn fs_join(in: StageIn) -> @location(0) vec4<f32> {\n    \
+            let s = textureSampleLevel(half_picture, linear_sampler, in.uv, 0.0);\n    \
+            return textureSampleLevel(scene_color, linear_sampler, in.uv, 0.0) * s.a + s;\n}\n";
+        let fast = format!("{SPLIT}{stage}");
+        let frame = |post: &mut ModPost, version: u64, source: &str| {
+            let started = Instant::now();
+            let there = post.prepare_at(&device, version, source, false, false, false, started);
+            assert!(started.elapsed() < Duration::from_millis(100), "a frame waited {:?}", started.elapsed());
+            there
+        };
+        let until = |post: &mut ModPost, what: &dyn Fn(&mut ModPost) -> bool| {
+            for _ in 0..6000 {
+                if what(post) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+        assert!(!frame(&mut post, 1, &fast));
+        assert!(!post.ready(1, false, false));
+        assert!(until(&mut post, &|post| frame(post, 1, &fast)));
+        assert!(post.ready(1, false, false));
+        let split = |post: &ModPost, version| {
+            matches!(post.passes.get(key(version)).map(|p| &p.pipelines), Some(Pipelines::Split { .. }))
+        };
+        assert!(split(&post, 1));
+        assert!(until(&mut post, &|post| {
+            post.tend(&device);
+            matches!(post.passes.entry(key(1)).unwrap().ahead, Ahead::Ready(_))
+        }));
+        assert!(post.passes.get(key(1)).unwrap().module.is_none());
+        assert!(frame(&mut post, 2, SPLIT));
+        assert_eq!(post.drawing, Some(key(1)));
+        assert!(!post.ready(2, false, false));
+        assert!(until(&mut post, &|post| frame(post, 2, SPLIT) && post.drawing == Some(key(2))));
+        assert!(post.ready(2, false, false) && !split(&post, 2));
+        // and back at once
+        assert!(frame(&mut post, 1, &fast));
+        assert_eq!(post.drawing, Some(key(1)));
+    }
+
+    /// `HORIZON_MOD_PASS=FILE cargo test --release -p horizon-client --lib the_pass_in_a_file -- --ignored --nocapture`:
+    /// builds the pass in FILE (a mod's source, without the prelude; with the atlas's bindings) as the game does, and
+    /// says what took how long: the build itself, then its `fs_main` ahead. For the time with nothing in the driver's
+    /// cache, point `__GL_SHADER_DISK_CACHE_PATH` at a new folder.
+    #[test]
+    #[ignore = "times the build of the pass in $HORIZON_MOD_PASS"]
+    fn the_pass_in_a_file_is_built_and_timed() {
+        let Ok(path) = std::env::var("HORIZON_MOD_PASS") else {
+            eprintln!("HORIZON_MOD_PASS is not set: skipped");
+            return;
+        };
+        let Some(device) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let source = std::fs::read_to_string(&path).expect("the pass's file");
+        let post = ModPost::new(&device, wgpu::TextureFormat::Bgra8Unorm);
+        let layouts = &post.layouts[1];
+        let (whole, join) = (layouts.pipeline_layout.clone(), layouts.join_pipeline_layout.clone());
+        let format = post.format;
+        let build = std::thread::Builder::new().stack_size(BUILD_STACK).spawn(move || {
+            let started = Instant::now();
+            let full = format!("{PRELUDE}\n{source}");
+            let stages = validate(&full).expect("a valid pass");
+            let mut detail = String::new();
+            let checked = started.elapsed();
+            let pass = build(&device, [&whole, &join], format, &full, stages, true, false, checked, &mut detail);
+            eprintln!("{path} ({} KiB, {stages:?}): built in {} ms{detail}", source.len() >> 10, started.elapsed().as_millis());
+            let pass = pass.expect("the pass builds");
+            if let Some(module) = &pass.module {
+                let started = Instant::now();
+                scoped(&device, || pipeline(&device, module, &whole, "fs_main", &[target(format)])).expect("fs_main builds");
+                eprintln!("its fs_main ahead: {} ms", started.elapsed().as_millis());
+            }
+        });
+        build.expect("a thread").join().expect("the build");
     }
 
     /// A pass with the atlas declares bindings 8 to 16 itself (the prelude only shows them in its comments), so it
@@ -1144,13 +2080,13 @@ mod tests {
         let mut post = ModPost::new(&device, rgba8);
         post.fail_builds = 0;
         // no atlas given yet: a pass with it waits
-        assert!(!post.prepare(&device, 1, ATLAS, true, false));
+        assert!(!post.prepare_at(&device, 1, ATLAS, true, false, true, Instant::now()));
         post.set_atlas(&[array(&first), array(&second)], &sampler);
         // without the capability the pass's bindings are not in the layout: refused, logged
-        assert!(!post.prepare(&device, 1, ATLAS, false, false));
-        assert!(matches!(post.built.as_ref().unwrap().state, State::Refused));
+        assert!(!post.prepare_at(&device, 1, ATLAS, false, false, true, Instant::now()));
+        assert!(post.refused());
         // with it, built (the same version: another layout is another pass)
-        assert!(post.prepare(&device, 1, ATLAS, true, false));
+        assert!(post.prepare_at(&device, 1, ATLAS, true, false, true, Instant::now()));
         let size = 4;
         let world = texture(
             "world",
@@ -1242,13 +2178,13 @@ mod tests {
         // a pass that doesn't use the atlas runs with it as without
         let plain = "@fragment fn fs_main(in: StageIn) -> @location(0) vec4<f32> {\n    \
             return textureSampleLevel(scene_color, linear_sampler, in.uv, 0.0);\n}\n";
-        assert!(post.prepare(&device, 2, plain, true, false));
+        assert!(post.prepare_at(&device, 2, plain, true, false, true, Instant::now()));
         assert!(
             draw(&mut post, [0.0; 4])
                 .iter()
                 .all(|&p| p == [9, 9, 9, 255])
         );
-        assert!(post.prepare(&device, 2, plain, false, false));
+        assert!(post.prepare_at(&device, 2, plain, false, false, true, Instant::now()));
         assert!(
             draw(&mut post, [0.0; 4])
                 .iter()
@@ -1297,9 +2233,9 @@ mod tests {
         let mut post = ModPost::new(&device, rgba8);
         post.fail_builds = 0;
         // declared but not asked for: refused
-        assert!(!post.prepare(&device, 1, counter, false, false));
-        assert!(matches!(post.built.as_ref().unwrap().state, State::Refused));
-        assert!(post.prepare(&device, 1, counter, false, true));
+        assert!(!post.prepare_at(&device, 1, counter, false, false, true, Instant::now()));
+        assert!(post.refused());
+        assert!(post.prepare_at(&device, 1, counter, false, true, true, Instant::now()));
         let run = |post: &mut ModPost| -> [u8; 4] {
             let mut encoder = device.create_command_encoder(&Default::default());
             let out = post

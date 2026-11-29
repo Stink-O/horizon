@@ -14,6 +14,11 @@
 //! the land by where it belongs and not by where it was thrown, to the pixel. Without one, `DEFAULT` keeps the warp's
 //! default: the texture, less the faces no light reaches. All of it goes in only for these pipelines.
 //!
+//! The warp's pipelines are built on a thread of their own (naga and the driver take a second or so, more for a big one),
+//! so no frame waits for them (but on macOS, as for a mod's post pass): until they are ready the world is drawn
+//! unwarped. One asked for while another is being built is built beside it, and the last few built are kept, so going
+//! back to one costs nothing.
+//!
 //! `copies` draws the solid sections within `radius` of `anchor` that many times more, with their number (1 up) in
 //! `copy`: so a mod can multiply the land near a point. It is ignored on `Flat` frames' path (which has no use here: the
 //! warp's frames take the per-section draws, which the emulated multi-draw of Metal also runs, one call a draw).
@@ -33,6 +38,7 @@ pub struct WorldWarp<'a> {
 }
 
 /// What the pipelines are built from.
+#[derive(Clone)]
 pub(super) struct Kit {
     pub layout: wgpu::PipelineLayout,
     pub entity_layout: wgpu::PipelineLayout,
@@ -149,133 +155,238 @@ fn validate(source: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-impl Renderer {
-    /// The warp's pipelines ready for this frame: built when its source changes, not again if it was refused.
-    pub(super) fn prepare_warp(&mut self, w: &WorldWarp<'_>) -> bool {
-        if self.warp.as_ref().is_some_and(|p| p.version == w.version) {
-            return true;
-        }
-        if self.warp_refused == Some(w.version) {
-            return false;
-        }
-        match self.build_warp(w.version, w.source) {
-            Ok(p) => {
-                self.warp = Some(p);
-                true
-            }
-            Err(e) => {
-                log::warn!("Horizon: a mod's world warp did not compile: {e}");
-                self.warp_refused = Some(w.version);
-                false
-            }
+/// How many warps are kept built besides the one in use, and how many may be being built at once.
+const KEPT: usize = 4;
+const BUILDS: usize = 2;
+
+type Built = std::result::Result<Pipelines, String>;
+
+/// The warps besides the one in use: built and kept (the least lately used first), being built, refused.
+#[derive(Default)]
+pub(super) struct Builds {
+    kept: Vec<Pipelines>,
+    under_way: Vec<(u64, std::sync::mpsc::Receiver<Built>)>,
+    refused: Vec<u64>,
+}
+
+impl Builds {
+    fn keep(&mut self, p: Pipelines) {
+        self.kept.retain(|k| k.version != p.version);
+        self.kept.push(p);
+        if self.kept.len() > KEPT {
+            self.kept.remove(0);
         }
     }
 
-    fn build_warp(&self, version: u64, source: &str) -> std::result::Result<Pipelines, String> {
-        let started = std::time::Instant::now();
-        let terrain = warped_terrain(source).ok_or("no warp marker in the terrain's shader")?;
-        let entity = with_warp(&entity_shader(), for_entities(source)).ok_or("no warp marker in the entities' shader")?;
-        validate(&terrain)?;
-        validate(&entity)?;
-        let device = &self.device;
-        let kit = &self.warp_kit;
-        let module = |label, source: String| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            })
-        };
-        let terrain = module("Warped terrain", terrain);
-        let entity = module("Warped entities", entity);
-        let instance_attributes = wgpu::vertex_attr_array![5=>Float32x4];
-        let buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<TerrainVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &TERRAIN_ATTRIBUTES,
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: 16,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &instance_attributes,
-            }),
-        ];
-        let constants = [
-            ("SPRITE_ARRAYS", kit.sprite_constants[0]),
-            ("SPRITE_SPLIT", kit.sprite_constants[1]),
-        ];
-        let depth = wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
-            stencil: Default::default(),
-            bias: Default::default(),
-        };
-        let terrain_pipeline = |label, fragment, blend| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&kit.layout),
-                vertex: wgpu::VertexState {
-                    module: &terrain,
-                    entry_point: Some("vs_terrain"),
-                    compilation_options: Default::default(),
-                    buffers: &buffers,
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: Some(depth.clone()),
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &terrain,
-                    entry_point: Some(fragment),
-                    compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants,
-                        ..Default::default()
-                    },
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: kit.format,
-                        blend,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let solid = terrain_pipeline("Warped terrain solid", "fs_warp_solid", None);
-        let translucent = terrain_pipeline("Warped terrain translucent", "fs_warp_translucent", Some(wgpu::BlendState::ALPHA_BLENDING));
-        let entity_attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Uint32,3=>Unorm8x4,4=>Uint8x4,5=>Snorm8x4];
-        let entity = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Warped entities"),
-            layout: Some(&kit.entity_layout),
+    /// Takes in the builds that have ended, after waiting for `wait`'s.
+    fn tend(&mut self, wait: Option<u64>) {
+        use std::sync::mpsc::TryRecvError;
+        let stopped = || Err("its build stopped".to_string());
+        let mut i = 0;
+        while i < self.under_way.len() {
+            let (version, done) = &self.under_way[i];
+            let got = if wait == Some(*version) {
+                Some(done.recv().unwrap_or_else(|_| stopped()))
+            } else {
+                match done.try_recv() {
+                    Ok(built) => Some(built),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(stopped()),
+                }
+            };
+            let Some(built) = got else {
+                i += 1;
+                continue;
+            };
+            let version = self.under_way.swap_remove(i).0;
+            match built {
+                Ok(p) => self.keep(p),
+                Err(e) => {
+                    log::warn!("Horizon: a mod's world warp did not compile: {e}");
+                    self.refused.push(version);
+                    if self.refused.len() > 16 {
+                        self.refused.remove(0);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Renderer {
+    /// Takes in the warp builds that have ended (a frame without a warp too, so `mod_warp_ready` knows).
+    pub(super) fn tend_warps(&mut self) {
+        self.warp_builds.tend(None);
+    }
+
+    /// Whether `version` of a world warp's build is over: built (a frame with it on is drawn warped), or refused
+    /// (logged; the world is drawn unwarped), so a mod waiting on `render.warp-ready` never waits for nothing.
+    pub fn mod_warp_ready(&self, version: u64) -> bool {
+        self.warp.as_ref().is_some_and(|p| p.version == version)
+            || self.warp_builds.kept.iter().any(|p| p.version == version)
+            || self.warp_builds.refused.contains(&version)
+    }
+
+    /// The warp's pipelines ready for this frame: built when its source is new, on a thread of its own, not again if
+    /// it was refused. Until they are ready the world is drawn unwarped; only on macOS does the frame wait.
+    pub(super) fn prepare_warp(&mut self, w: &WorldWarp<'_>) -> bool {
+        let wait = cfg!(target_os = "macos");
+        for _ in 0..2 {
+            self.warp_builds.tend(wait.then_some(w.version));
+            if self.warp.as_ref().is_some_and(|p| p.version == w.version) {
+                return true;
+            }
+            let builds = &mut self.warp_builds;
+            if let Some(i) = builds.kept.iter().position(|p| p.version == w.version) {
+                let p = builds.kept.remove(i);
+                if let Some(was) = self.warp.replace(p) {
+                    builds.keep(was);
+                }
+                return true;
+            }
+            if builds.refused.contains(&w.version) {
+                return false;
+            }
+            if !builds.under_way.iter().any(|(v, _)| *v == w.version) {
+                if builds.under_way.len() >= BUILDS {
+                    return false;
+                }
+                let (device, kit, version, source) =
+                    (self.device.clone(), self.warp_kit.clone(), w.version, w.source.to_string());
+                let (send, done) = std::sync::mpsc::channel();
+                // (naga walks a big shader deeply: the render thread's stack is no guide)
+                let thread = std::thread::Builder::new().name("mod world warp".into()).stack_size(64 << 20).spawn(move || {
+                    // (behind the frames and the ticks: neither waits for this)
+                    horizon_threads::behind_server();
+                    let _ = send.send(build(&device, &kit, version, &source));
+                });
+                match thread {
+                    Ok(_) => builds.under_way.push((version, done)),
+                    Err(e) => {
+                        log::warn!("Horizon: a mod's world warp was not built: {e}");
+                        return false;
+                    }
+                }
+            }
+            if !wait {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+/// The warp's pipelines for `version` of its source, on the calling thread (a build's own), under error scopes: what
+/// wgpu or the driver refuses is an error to log, not a device fault.
+fn build(device: &wgpu::Device, kit: &Kit, version: u64, source: &str) -> Built {
+    let started = std::time::Instant::now();
+    let terrain = warped_terrain(source).ok_or("no warp marker in the terrain's shader")?;
+    let entity = with_warp(&entity_shader(), for_entities(source)).ok_or("no warp marker in the entities' shader")?;
+    validate(&terrain)?;
+    validate(&entity)?;
+    let pipelines = mod_post::scoped(device, || pipelines(device, kit, version, terrain, entity)).map_err(|failure| match failure {
+        mod_post::Failure::Invalid(e) | mod_post::Failure::Driver(e) => e,
+    })?;
+    log::info!("Horizon: a mod's world warp built in {} ms", started.elapsed().as_millis());
+    Ok(pipelines)
+}
+
+fn pipelines(device: &wgpu::Device, kit: &Kit, version: u64, terrain: String, entity: String) -> Pipelines {
+    let module = |label, source: String| {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        })
+    };
+    let terrain = module("Warped terrain", terrain);
+    let entity = module("Warped entities", entity);
+    let instance_attributes = wgpu::vertex_attr_array![5=>Float32x4];
+    let buffers = [
+        Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<TerrainVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &TERRAIN_ATTRIBUTES,
+        }),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: 16,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &instance_attributes,
+        }),
+    ];
+    let constants = [
+        ("SPRITE_ARRAYS", kit.sprite_constants[0]),
+        ("SPRITE_SPLIT", kit.sprite_constants[1]),
+    ];
+    let depth = wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: Some(true),
+        depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+        stencil: Default::default(),
+        bias: Default::default(),
+    };
+    let terrain_pipeline = |label, fragment, blend| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(label),
+            layout: Some(&kit.layout),
             vertex: wgpu::VertexState {
-                module: &entity,
-                entry_point: Some("vs_entity"),
+                module: &terrain,
+                entry_point: Some("vs_terrain"),
                 compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &entity_attributes,
-                })],
+                buffers: &buffers,
             },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: Some(depth.clone()),
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &entity,
-                entry_point: Some("fs_entity"),
-                compilation_options: Default::default(),
+                module: &terrain,
+                entry_point: Some(fragment),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: &constants,
+                    ..Default::default()
+                },
                 targets: &[Some(wgpu::ColorTargetState {
                     format: kit.format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
             }),
             multiview_mask: None,
             cache: None,
-        });
-        log::info!("Horizon: a mod's world warp built in {} ms", started.elapsed().as_millis());
-        Ok(Pipelines { version, solid, translucent, entity })
-    }
+        })
+    };
+    let solid = terrain_pipeline("Warped terrain solid", "fs_warp_solid", None);
+    let translucent = terrain_pipeline("Warped terrain translucent", "fs_warp_translucent", Some(wgpu::BlendState::ALPHA_BLENDING));
+    let entity_attributes = wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Uint32,3=>Unorm8x4,4=>Uint8x4,5=>Snorm8x4];
+    let entity = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("Warped entities"),
+        layout: Some(&kit.entity_layout),
+        vertex: wgpu::VertexState {
+            module: &entity,
+            entry_point: Some("vs_entity"),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<Vertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &entity_attributes,
+            })],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(depth.clone()),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &entity,
+            entry_point: Some("fs_entity"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: kit.format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+    Pipelines { version, solid, translucent, entity }
 }
 
 #[cfg(test)]

@@ -557,6 +557,44 @@ fn a_history_is_asked_for_and_ended_with_the_pass() {
     assert!(!mods.post().unwrap().history);
 }
 
+/// `render.post-ready` and `render.warp-ready` answer what the game last said it has built, for the pass and the warp
+/// the mod last gave: through `clear-post`, and not for another source.
+#[test]
+fn a_mod_is_told_when_its_pass_and_its_warp_are_built() {
+    let mut mods = load("horizon_mods_test_guest.hmod");
+    let ready = |mods: &mut Mods| {
+        mods.drain();
+        mods.command("ready");
+        mods.drain().into_iter().find_map(|o| match o {
+            Output::Chat { text, .. } => Some(text),
+            _ => None,
+        })
+    };
+    assert_eq!(mods.render_asked(), (None, None));
+    assert_eq!(ready(&mut mods).as_deref(), Some("post false warp false"));
+    mods.command("history off");
+    mods.command("warp fn world_warp() {}");
+    let (Some((post, true, false)), Some(warp)) = mods.render_asked() else {
+        panic!("{:?}", mods.render_asked());
+    };
+    assert_eq!(ready(&mut mods).as_deref(), Some("post false warp false"), "asked for, not built yet");
+    mods.set_render_built(Some(post), None);
+    assert_eq!(ready(&mut mods).as_deref(), Some("post true warp false"));
+    mods.set_render_built(Some(post), Some(warp));
+    assert_eq!(ready(&mut mods).as_deref(), Some("post true warp true"));
+    // (the pass cleared: its build goes on, and it is still the one asked about)
+    mods.command("clear");
+    assert_eq!(mods.render_asked().0, Some((post, true, false)));
+    assert_eq!(ready(&mut mods).as_deref(), Some("post true warp true"));
+    // another pass (the same source with a history) and another warp are not the ones built
+    mods.command("history on");
+    mods.command("warp fn world_warp() { }");
+    assert_eq!(mods.render_asked().0, Some((post, true, true)));
+    assert_ne!(mods.render_asked().1, Some(warp));
+    mods.set_render_built(None, Some(warp));
+    assert_eq!(ready(&mut mods).as_deref(), Some("post false warp false"));
+}
+
 /// The game's stand-in for the atlas: a grass block (its top tinted, its sides overlaid) and nothing else.
 struct GrassOnly(u64);
 impl AtlasLookup for GrassOnly {

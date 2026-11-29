@@ -389,6 +389,14 @@ interface render {
     /// also draw its costly part at half size: `fs_half` and `fs_join`
     /// beside `fs_main` (docs/mods.md, "A half-size stage").
     set-post: func(wgsl: string);
+    /// Whether the build of the pass last given to `set-post` is over: built (a frame with it is drawn with it), or
+    /// failed (logged; drawn without, as before). The game builds a pass on a thread of its own, from the first frame
+    /// that has it (so once `set-params` is given too), for as long as that takes (a big pass with nothing in the
+    /// graphics driver's cache: up to a minute), and its frames go on without the pass meanwhile; the build goes on
+    /// after `clear-post`, the newest pass given wins, and what is built is kept (docs/mods.md, "A mod's post
+    /// pass"). False while it is being built and before any frame had it. It follows the frames a tick or so
+    /// behind. A build without this function builds a pass on the frame that first has it, which waits (API 14).
+    post-ready: func() -> bool;
     /// Sixteen floats the pass reads as `frame.mod_params[0..4]`, kept until
     /// changed. The pass runs only while some are set.
     set-params: func(params: list<f32>);
@@ -416,6 +424,10 @@ interface render {
     /// while `warp-on` holds it on. After a line `// [fragments]` the source may go on with `world_fragment`, every pixel
     /// of the terrain with where it really is, where it is drawn, its texture and its light (docs/mods.md).
     set-warp: func(wgsl: string);
+    /// Whether the build of the world warp last given to `set-warp` is over (built, or refused and logged), as
+    /// `post-ready` for the pass: it is built on a thread of its own from the first frame it is on (`warp-on`), and
+    /// until then the world is drawn unwarped (API 14).
+    warp-ready: func() -> bool;
     /// Turns the world warp on or off (off by default, and when the mod stops). While on, nothing is left out of a
     /// frame by where it was: more is drawn. `copies` (at most 8) draws the solid sections within `radius` blocks of
     /// (x, y, z) that many times more, each with its number (1 up) as the warp's `copy`.
