@@ -13,6 +13,9 @@
 //! the player near it or some hundreds of blocks off, so a strike's reads come back mostly unloaded at first.
 //! Between strikes the mod's screen is opened now and then (`/orbital wheel`; `SOAK_UI=0` leaves it shut), its scroll
 //! wheel turned and its frames painted, with the GUI's metrics and font given as the game gives them (API 14).
+//! The post pass and the world warp it gives are taken as built `SOAK_BUILD` ticks (default 20) after they are first
+//! asked for, so `render.post-ready` and `render.warp-ready` answer false a while and then true, as the game's
+//! threads make them (API 14).
 //! Prints each hook's worst call; exits 1 if the mod stopped, or any call used over `SOAK_MAX` (percent, default 50)
 //! of its fuel.
 //! Copy the mod somewhere first: its `storage` is kept beside it.
@@ -347,6 +350,9 @@ enum Ask {
 }
 
 struct Soak {
+    /// Ticks a pass or a warp takes to build, and what was last asked for with the tick it was first seen.
+    build_ticks: u64,
+    asked: (Option<(u64, u64)>, Option<(u64, u64)>),
     mods: Mods,
     world: World,
     rng: Rng,
@@ -556,12 +562,26 @@ impl Soak {
         self.answer();
         let snap = self.snapshot();
         self.mods.set_snapshot(snap);
+        self.built();
         self.mods.tick(self.tick);
         self.after("tick", 50_000_000);
         for _ in 0..self.frames {
             self.mods.frame(self.frame_s);
             self.after("frame", 10_000_000);
         }
+    }
+    /// Says which pass and warp are built, as the game does each frame: each `build_ticks` after it was first asked for.
+    fn built(&mut self) {
+        let (post, warp) = self.mods.render_asked();
+        let now = self.tick;
+        let seen = |old: Option<(u64, u64)>, v: Option<u64>| match (old, v) {
+            (Some((o, at)), Some(v)) if o == v => Some((v, at)),
+            (_, Some(v)) => Some((v, now)),
+            _ => None,
+        };
+        self.asked = (seen(self.asked.0, post.map(|p| p.0)), seen(self.asked.1, warp));
+        let ready = |a: Option<(u64, u64)>| a.filter(|&(_, at)| now >= at + self.build_ticks).map(|(v, _)| v);
+        self.mods.set_render_built(ready(self.asked.0), ready(self.asked.1));
     }
     /// The mod's screen opened (`/orbital wheel`), its wheel turned for a second or two and its frames painted, then
     /// closed as Escape closes it.
@@ -694,6 +714,8 @@ fn main() {
         ui_rng: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1),
         ui: std::env::var("SOAK_UI").map_or(true, |v| v != "0"),
         shapes: 0,
+        build_ticks: std::env::var("SOAK_BUILD").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
+        asked: (None, None),
     };
     // (the GUI as at 2560 x 1440, scale 4, and the font's advances, as the game gives them for ui.metrics and
     // ui.text-width)
