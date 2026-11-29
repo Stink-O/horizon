@@ -170,10 +170,11 @@ struct Key {
     history: bool,
 }
 
-/// How many passes are kept (the least lately asked for goes first): each holds its pipelines in the driver, so a
-/// mod with dozens of big passes does not keep them all for the whole session; the driver's own cache makes one let
-/// go of quick to build again.
-const KEPT: usize = 12;
+/// How many passes are kept (the least lately asked for goes first). Each holds its pipelines in the driver: for a
+/// big pass some 50 MiB of the game's memory and 30 to 100 MiB of video memory (measured on an RTX 4070 with a
+/// mod's passes of 140 to 260 KiB), so a mod with dozens of them must not keep them all for the whole session. One
+/// let go of is quick to have again: the driver's own cache builds it in some 50 ms, off the frame.
+const KEPT: usize = 4;
 /// How many builds may be under way at once (one asked for meanwhile waits for room): one. The driver's work on a big
 /// pass with nothing in its cache takes gigabytes of memory while it lasts; two at once take twice that.
 const BUILDS: usize = 1;
@@ -815,7 +816,8 @@ impl ModPost {
 
     /// Whether `version` of a source (with the atlas's bindings, with a history) is built: `prepare` would draw that
     /// pass itself, not one standing in for it.
-    pub fn ready(&self, version: u64, atlas: bool, history: bool) -> bool {
+    #[cfg(test)]
+    fn ready(&self, version: u64, atlas: bool, history: bool) -> bool {
         let key = Key {
             version,
             atlas,

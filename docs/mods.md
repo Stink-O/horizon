@@ -191,8 +191,9 @@ lasts, and a build can't be stopped part way. The newest pass given wins. One gi
 waits for that build to end and is built next; what the other build made is let go as it lands ("no longer asked for:
 let go" in the log; the driver's own cache has it by then, so it is quick to build if it is given again), and a pass
 that waited and was never started is not built at all once a newer one is given. So handing passes over one after
-another never piles up builds. What is built and wanted is kept (the 12 last given), so going back to one costs
-nothing.
+another never piles up builds. What is built and wanted is kept (the 4 last given: each holds some tens of megabytes
+of memory and of video memory), so going back to one costs nothing; one let go of is built again when it is given,
+in some 50 ms once the graphics driver's own cache has it.
 
 `render.post-ready()` says whether a frame given the pass last given is drawn with it by now, or never will be (API
 14): true once it is built, true while its other quality stands in for it (below), and true once its build failed
