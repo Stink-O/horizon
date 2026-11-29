@@ -274,11 +274,15 @@ impl Game<'_> {
     pub(super) fn mods_key(&mut self, _key: KeyCode, _pressed: bool, _repeat: bool) {}
     pub(super) fn close_mod_screen(&mut self) {}
     pub(super) fn mod_screen_click(&mut self, _button: MouseButton) {}
-    pub(super) fn mod_screen_key(&mut self, _key: KeyCode, _text: Option<&str>) {}
+    pub(super) fn mod_screen_key(&mut self, _key: KeyCode, _text: Option<&str>, _repeat: bool) {}
     pub(super) fn mod_screen_type(&mut self, _text: &str) {}
     pub(super) fn draw_mod_screen(&self, _batch: &mut HudBatch) {}
     pub(super) fn draw_mod_overlays(&self, _batch: &mut HudBatch) {}
+    pub(super) fn draw_mod_lingers(&self, _batch: &mut HudBatch) {}
     pub(super) fn mod_backdrop_blur(&self) -> f32 {
+        0.0
+    }
+    pub(super) fn mod_linger_blur(&self) -> f32 {
         0.0
     }
     pub(super) fn mod_screen_scroll(&mut self, _notches: f32) {}
@@ -1007,14 +1011,25 @@ impl Game<'_> {
             .push_event(&id, InputEvent::ScreenClick(click));
     }
     /// A key pressed on a mod's screen (repeats too): the characters it types, or its name when it types none
-    /// (`input.poll-typed`). Escape stays the game's: it closes the screen.
-    pub(super) fn mod_screen_key(&mut self, key: KeyCode, text: Option<&str>) {
+    /// (`input.poll-typed`). Escape stays the game's: it closes the screen. A press that is no repeat is also the
+    /// mod's own keybinds on that key, as the player bound them in Controls (`input.poll-screen-keys`): while its
+    /// screen is open the mod gets no `key-down`.
+    pub(super) fn mod_screen_key(&mut self, key: KeyCode, text: Option<&str>, repeat: bool) {
         if self.screen != Screen::Mod || key == KeyCode::Escape {
             return;
         }
         let Some(id) = self.mods.screen.clone() else {
             return;
         };
+        if !repeat && let Some(pressed) = keybinds::key_name(key) {
+            for k in self.mods.mods.keys() {
+                if k.mod_id == id
+                    && self.settings.keys.get(&format!("key.{}.{}", k.mod_id, k.name)) == pressed
+                {
+                    self.mods.mods.push_screen_key(&id, &k.name);
+                }
+            }
+        }
         // Backspace, Enter and Tab type control characters: those are keys.
         let text: String = text
             .unwrap_or("")
@@ -1056,6 +1071,22 @@ impl Game<'_> {
     /// How much of the menu blur the open mod screen's backdrop asks for (`ui.backdrop`), 0 to 1.
     pub(super) fn mod_backdrop_blur(&self) -> f32 {
         self.mods.screen.as_deref().map_or(0.0, |id| self.mods.mods.backdrop(id).0)
+    }
+    /// How much of the menu blur the mods' lingering screens ask for while playing (`ui.linger`), 0 to 1: the most
+    /// any asks. 0 with none, which is nearly always.
+    pub(super) fn mod_linger_blur(&self) -> f32 {
+        self.mods.mods.lingers().map(|(_, _, blur, _)| blur).fold(0.0, f32::max)
+    }
+    /// The mods' lingering screens (`ui.linger`), drawn while playing where a screen is: over the world and the HUD
+    /// (blurred by `Game::menu_blur`), each over its own dim.
+    pub(super) fn draw_mod_lingers(&self, batch: &mut HudBatch) {
+        for (_, shapes, _, dim) in self.mods.mods.lingers() {
+            if dim > 0.0 {
+                let a = (dim * 255.0).round() as u8;
+                batch.fill(&self.gui.atlas, 0.0, 0.0, batch.width, batch.height, rgba(0, 0, 0, a));
+            }
+            self.draw_mod_shapes(batch, shapes);
+        }
     }
     /// The mods' overlays (`ui.overlay`), drawn with the HUD while playing.
     pub(super) fn draw_mod_overlays(&self, batch: &mut HudBatch) {

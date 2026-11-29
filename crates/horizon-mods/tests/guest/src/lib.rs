@@ -9,12 +9,20 @@
 //! <above>` asks for the blocks of n columns, `/blocks` chats the answers, `/sprites <name>...` chats
 //! what `atlas.block-sprites` says of each block (and `atlas.resources-version`), `/paint` opens a screen with
 //! one of each of `ui.paint`'s shapes and a backdrop, `/overlay [off]` sets (or removes) an overlay of two shapes,
-//! `/scroll` chats `input.poll-scroll`, `/measure <size> <text>` chats `ui.text-width` and `ui.metrics`; `tick`
-//! and `frame` do nothing, to measure the cost of a call.
+//! `/scroll` chats `input.poll-scroll`, `/measure <size> <text>` chats `ui.text-width` and `ui.metrics`, `/keys`
+//! chats `input.poll-screen-keys`, `/close` closes the screen, `/linger [hold|off]` gives `ui.linger` two shapes, a blur and a dim (`hold`: again
+//! every frame from then on; `off`: removes it); `tick` and `frame` do nothing else, to measure the cost of a call.
 use horizon_mod_sdk::{Mod, Registration, atlas, chat, input, render, storage, ui, world};
 
 struct Guest {
     ticks: u64,
+    /// `/linger hold`: `ui.linger` is given again every frame.
+    lingering: bool,
+}
+
+fn linger() {
+    let rect = ui::Rect { x: 0.0, y: 0.0, w: 4.0, h: 4.0 };
+    ui::linger(&[ui::Shape::Basic(ui::Draw::Fill((rect, 0xFFFF_FFFF))), ui::Shape::Rounded((rect, 2.0, 0xFF00_0000, None))], 0.5, 0.25);
 }
 
 impl Mod for Guest {
@@ -22,16 +30,21 @@ impl Mod for Guest {
         let hooks = [
             "spin", "panic", "grow", "hello", "save", "load", "save_key", "fly", "screen", "typed",
             "surface", "heights", "data", "history", "warp", "warpdata", "hold", "tint", "offset", "shift", "clear", "ready", "view", "columns", "blocks",
-            "sprites", "paint", "overlay", "scroll", "measure",
+            "sprites", "paint", "overlay", "scroll", "measure", "keys", "linger", "close",
         ]
         .into_iter()
         .fold(Registration::new(), Registration::command)
         .on_tick()
         .on_frame();
-        Ok((Guest { ticks: 0 }, hooks))
+        Ok((Guest { ticks: 0, lingering: false }, hooks))
     }
     fn tick(&mut self, _tick: u64) {
         self.ticks += 1;
+    }
+    fn frame(&mut self, _seconds: f32) {
+        if self.lingering {
+            linger();
+        }
     }
     fn command(&mut self, name: &str, args: &str) -> Result<Option<String>, String> {
         match name {
@@ -101,6 +114,23 @@ impl Mod for Guest {
             }
             "scroll" => {
                 chat::show(&format!("{}", input::poll_scroll()));
+                Ok(None)
+            }
+            "keys" => {
+                chat::show(&input::poll_screen_keys().join(", "));
+                Ok(None)
+            }
+            "close" => {
+                ui::close();
+                Ok(None)
+            }
+            "linger" => {
+                self.lingering = args == "hold";
+                if args == "off" {
+                    ui::linger(&[], 0.0, 0.0);
+                } else {
+                    linger();
+                }
                 Ok(None)
             }
             "measure" => {

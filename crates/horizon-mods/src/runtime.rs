@@ -68,6 +68,9 @@ const KEYS: usize = 32;
 const UI_DRAWS: usize = 4096;
 /// Points one `line` or `fan` shape may have (the rest are left out).
 pub const UI_POINTS: usize = 4096;
+/// Seconds of frames a mod's `ui.linger` lasts after the mod last gave it: a mod that stops asking (or hangs on
+/// without drawing) never leaves the world blurred.
+pub const LINGER_SECS: f32 = 0.25;
 /// Commands one call may queue (`world.run-commands`), sounds per call.
 const COMMANDS_PER_CALL: usize = 8192;
 const SOUNDS_PER_CALL: usize = 64;
@@ -308,6 +311,10 @@ struct State {
     overlay: Vec<Shape>,
     /// `input.poll-scroll`: notches turned on its open screen since the last call.
     scroll: f32,
+    /// `input.poll-screen-keys`: its registered keys pressed on its open screen since the last call, by name.
+    screen_keys: Vec<String>,
+    /// `ui.linger`: its closed screen's leaving, drawn over the game (none: nothing lingers).
+    linger: Option<Linger>,
     /// `ui.metrics`: the GUI's size and scale, as of this call.
     gui: GuiMetrics,
     /// `ui.text-width`: the game font's advances.
@@ -374,6 +381,15 @@ pub struct Mods {
     render_built: (Option<u64>, Option<u64>),
     /// How far the game draws the world (`render.distances`), as the game last gave it.
     view: ViewDistances,
+}
+
+/// `ui.linger`: the shapes of a closed screen's leaving, the blur and dim under them (0 to 1 each), and the seconds of
+/// frames since the mod last gave them (`Mods::frame` drops it at `LINGER_SECS`).
+struct Linger {
+    shapes: Vec<Shape>,
+    blur: f32,
+    dim: f32,
+    age: f32,
 }
 
 impl Default for ViewDistances {
@@ -616,6 +632,8 @@ impl Mods {
             backdrop: (0.0, 0.0),
             overlay: Vec::new(),
             scroll: 0.0,
+            screen_keys: Vec::new(),
+            linger: None,
             gui,
             font,
             post_source: None,
@@ -797,12 +815,32 @@ impl Mods {
     }
     /// A rendered frame, `seconds` after the last.
     pub fn frame(&mut self, seconds: f32) {
+        // (`ui.linger` ends by itself: it ages by the frames, a call of the mod's makes it new again, and one not
+        // given for `LINGER_SECS` is dropped)
+        let gone = if seconds.is_finite() { seconds.max(0.0) } else { LINGER_SECS };
+        self.each_linger(|l| {
+            if let Some(l) = l {
+                l.age += gone;
+            }
+        });
         self.each(
             "frame",
             FUEL_FRAME,
             |h| h.frame,
             |m, s| m.horizon_mods_events().call_frame(s, seconds),
         );
+        self.each_linger(|l| {
+            if l.as_ref().is_some_and(|l| l.age >= LINGER_SECS) {
+                *l = None;
+            }
+        });
+    }
+    fn each_linger(&mut self, f: impl Fn(&mut Option<Linger>)) {
+        for e in &mut self.entries {
+            if let Some(r) = e.run.as_mut() {
+                f(&mut r.store.data_mut().linger);
+            }
+        }
     }
     /// A chat line the player received, as plain text.
     pub fn chat(&mut self, text: &str) {
@@ -915,6 +953,19 @@ impl Mods {
             queue.push(typed);
         }
     }
+    /// Mod `id`'s registered key `name` went down on its own open screen (not a repeat), for its next
+    /// `poll-screen-keys`.
+    pub fn push_screen_key(&mut self, id: &str, name: &str) {
+        if let Some(run) = self.running_mut(id)
+            && run.store.data().screen.is_some()
+        {
+            let queue = &mut run.store.data_mut().screen_keys;
+            if queue.len() >= EVENTS_KEPT {
+                queue.remove(0);
+            }
+            queue.push(name.to_owned());
+        }
+    }
     /// The answer to mod `id`'s `surface-height` query, for its next `poll-surface-heights`.
     pub fn push_surface(&mut self, id: &str, answer: SurfaceHeights) {
         if let Some(run) = self.running_mut(id) {
@@ -1003,6 +1054,15 @@ impl Mods {
             (!s.overlay.is_empty()).then(|| (s.id.as_str(), s.overlay.as_slice()))
         })
     }
+    /// The running mods' lingering screens (`ui.linger`), in load order: each mod's id, its shapes, and the blur and
+    /// dim under them (0 to 1 each). None of a mod that stopped, or that has not given its own for `LINGER_SECS`.
+    pub fn lingers(&self) -> impl Iterator<Item = (&str, &[Shape], f32, f32)> {
+        self.entries.iter().filter_map(|e| {
+            let s = e.run.as_ref()?.store.data();
+            let l = s.linger.as_ref()?;
+            Some((s.id.as_str(), l.shapes.as_slice(), l.blur, l.dim))
+        })
+    }
     /// The GUI's size in GUI pixels and its scale (screen pixels a GUI pixel), for `ui.metrics` from the next call.
     pub fn set_gui_metrics(&mut self, width: f32, height: f32, scale: f32) {
         self.gui = GuiMetrics { width, height, scale };
@@ -1029,6 +1089,7 @@ impl Mods {
         {
             let s = run.store.data_mut();
             s.typed.clear();
+            s.screen_keys.clear();
             s.scroll = 0.0;
             s.backdrop = (0.0, 0.0);
             self.push_event(id, InputEvent::ScreenClosed);
@@ -1353,6 +1414,9 @@ impl input::Host for State {
     fn poll_scroll(&mut self) -> f32 {
         std::mem::take(&mut self.scroll)
     }
+    fn poll_screen_keys(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.screen_keys)
+    }
 }
 /// A mod's shapes made safe to keep: at most `UI_DRAWS`, texts clipped, at most `UI_POINTS` points a shape.
 fn tidy_shapes(mut shapes: Vec<Shape>) -> Vec<Shape> {
@@ -1382,6 +1446,8 @@ fn tidy_shapes(mut shapes: Vec<Shape>) -> Vec<Shape> {
 impl State {
     fn open_screen(&mut self, shapes: Vec<Shape>) {
         if self.screen.replace(tidy_shapes(shapes)).is_none() {
+            // (the screen is back: nothing of its last leaving lingers under it)
+            self.linger = None;
             let id = self.id.clone();
             self.out.push(Output::Screen { id, open: true });
         }
@@ -1399,6 +1465,7 @@ impl ui::Host for State {
     fn close(&mut self) {
         if self.screen.take().is_some() {
             self.typed.clear();
+            self.screen_keys.clear();
             self.scroll = 0.0;
             self.backdrop = (0.0, 0.0);
             let id = self.id.clone();
@@ -1414,6 +1481,17 @@ impl ui::Host for State {
     }
     fn overlay(&mut self, shapes: Vec<Shape>) {
         self.overlay = tidy_shapes(shapes);
+    }
+    fn linger(&mut self, shapes: Vec<Shape>, blur: f32, dim: f32) {
+        let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let (blur, dim) = (unit(blur), unit(dim));
+        // (nothing to draw and nothing under it: removed)
+        self.linger = (!shapes.is_empty() || blur > 0.0 || dim > 0.0).then(|| Linger {
+            shapes: tidy_shapes(shapes),
+            blur,
+            dim,
+            age: 0.0,
+        });
     }
     fn text_width(&mut self, text: String, size: f32) -> f32 {
         let text = clip(text);

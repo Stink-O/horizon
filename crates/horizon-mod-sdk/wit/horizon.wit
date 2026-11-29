@@ -163,6 +163,13 @@ interface input {
     /// scrolling screen calls it each tick or frame; what is left when the
     /// screen closes is dropped) (API 14).
     poll-scroll: func() -> f32;
+    /// The mod's registered keys pressed on its own open screen since the
+    /// last call, oldest first, by their names (as `key-down` gives them
+    /// while playing): whatever the player has bound each to in Controls. A
+    /// held key's repeats are left out. What the key types still comes
+    /// through `poll-typed`; what is left when the screen closes is dropped
+    /// (at most 256 are kept) (API 14).
+    poll-screen-keys: func() -> list<string>;
 }
 
 /// Capability `ui`: one screen the mod owns. The mod hands the game what to
@@ -289,6 +296,15 @@ interface ui {
     text-width: func(text: string, size: f32) -> f32;
     /// The GUI's size and scale (API 14).
     metrics: func() -> gui-metrics;
+    /// A closed screen's leaving, drawn over the game it has handed back:
+    /// shapes drawn while playing where the mod's screen was (over the
+    /// world, the HUD and any `overlay`, without taking the mouse or the
+    /// keys), over the world and HUD blurred and darkened as `backdrop`
+    /// does (each 0 to 1). It lasts only as long as the mod keeps giving it:
+    /// it is dropped a quarter of a second after the last call, at once when
+    /// the mod's screen opens or the mod stops, and by an empty list with no
+    /// blur and no dim. Not drawn under another screen (API 14).
+    linger: func(shapes: list<shape>, blur: f32, dim: f32);
 }
 
 /// Capability `atlas`: the game's block textures, for the mod's post pass

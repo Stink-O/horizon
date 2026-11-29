@@ -184,6 +184,7 @@ A key pressed on the mod's screen (capability `ui`), held keys repeating. Escape
 | `poll` | `func() -> list<event>` | The events since the last call, oldest first (at most 256 are kept). |
 | `poll-typed` | `func() -> list<typed>` | What was typed on the mod's screen since the last call, oldest first (at most 256 are kept; what is left when the screen closes is dropped). A mod with a text field calls it with `poll`, each tick. |
 | `poll-scroll` | `func() -> f32` | The scroll wheel's turns on the mod's screen since the last call, in notches, positive away from the player (as `poll-typed`, a mod with a scrolling screen calls it each tick or frame; what is left when the screen closes is dropped) (API 14). |
+| `poll-screen-keys` | `func() -> list<string>` | The mod's registered keys pressed on its own open screen since the last call, oldest first, by their names (as `key-down` gives them while playing): whatever the player has bound each to in Controls. A held key's repeats are left out. What the key types still comes through `poll-typed`; what is left when the screen closes is dropped (at most 256 are kept) (API 14). |
 
 ## `ui`
 
@@ -295,6 +296,7 @@ The GUI's width and height in GUI pixels, and how many screen pixels a GUI pixel
 | `overlay` | `func(shapes: list<shape>)` | Shapes drawn over the game while playing, under any open screen, without taking the mouse: replaces the overlay; an empty list removes it. Coordinates as `show`'s. Not drawn while the HUD is hidden (F1) (API 14). |
 | `text-width` | `func(text: string, size: f32) -> f32` | The width in GUI pixels a `label` of this text takes at this size (API 14). |
 | `metrics` | `func() -> gui-metrics` | The GUI's size and scale (API 14). |
+| `linger` | `func(shapes: list<shape>, blur: f32, dim: f32)` | A closed screen's leaving, drawn over the game it has handed back: shapes drawn while playing where the mod's screen was (over the world, the HUD and any `overlay`, without taking the mouse or the keys), over the world and HUD blurred and darkened as `backdrop` does (each 0 to 1). It lasts only as long as the mod keeps giving it: it is dropped a quarter of a second after the last call, at once when the mod's screen opens or the mod stops, and by an empty list with no blur and no dim. Not drawn under another screen (API 14). |
 
 ## `atlas`
 

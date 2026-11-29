@@ -1216,6 +1216,8 @@ struct Game<'a> {
     keys: HashSet<KeyCode>,
     // Physical input is separate from remapped and toggled movement keys.
     physical_keys: HashSet<KeyCode>,
+    /// The key press being handled is of a key that was already down (`physical_keys`): a held key's repeat.
+    key_held: bool,
     left: bool,
     right: bool,
     cursor: (f32, f32),
@@ -5065,6 +5067,10 @@ impl Game<'_> {
         // Screen.extractBlurredBackground blurs the world and HUD, while the
         // screen's background, widgets, toasts and debug overlay stay sharp.
         batch.blur_at = batch.vertices.len() as u32;
+        // `ui.linger`: a mod's closed screen fading out over the game, where its screen was.
+        if self.screen == Screen::Playing && self.title.is_none() {
+            self.draw_mod_lingers(&mut batch);
+        }
         match self.screen {
             Screen::Paused if self.pause_menu => self.draw_pause_menu(&mut batch),
             // PauseScreen(false): only its title, at the top.
@@ -10367,10 +10373,17 @@ impl Game<'_> {
                 && (self.screen.blurs_background(self.pause_menu)
                     || (self.screen == Screen::Win && self.win_screen_pauses())));
         let radius = self.settings.menu_blur as f32;
-        // `ui.backdrop`: a mod's screen blurs the world under it by its share of the menu blur.
-        if !blurred && self.title.is_none() && self.screen == Screen::Mod {
-            let radius = radius * self.mod_backdrop_blur();
-            return (radius >= 0.5).then_some(radius);
+        // `ui.backdrop`: a mod's screen blurs the world under it by its share of the menu blur; `ui.linger`: so does
+        // a mod's closed screen while it fades out over the game. Any share, down to nothing: the blur takes a
+        // radius between whole pixels, so one eased out never steps.
+        if !blurred && self.title.is_none() && matches!(self.screen, Screen::Mod | Screen::Playing) {
+            let share = if self.screen == Screen::Mod {
+                self.mod_backdrop_blur()
+            } else {
+                self.mod_linger_blur()
+            };
+            let radius = radius * share;
+            return (radius >= 0.02).then_some(radius);
         }
         (blurred && radius >= 1.0).then_some(radius)
     }
@@ -10893,9 +10906,11 @@ impl ApplicationHandler for Game<'_> {
             && let PhysicalKey::Code(key) = event.physical_key
         {
             if event.state == ElementState::Pressed {
-                self.physical_keys.insert(key);
+                // (a press of a key already down is a repeat, whatever the platform says of it)
+                self.key_held = !self.physical_keys.insert(key);
             } else {
                 self.physical_keys.remove(&key);
+                self.key_held = false;
             }
         }
         if let WindowEvent::Focused(false) = &event {
@@ -11477,7 +11492,8 @@ impl ApplicationHandler for Game<'_> {
                     self.extras_key(key, event.state == ElementState::Pressed, event.repeat);
                     self.mods_key(key, event.state == ElementState::Pressed, event.repeat);
                     if event.state == ElementState::Pressed {
-                        self.mod_screen_key(key, event.text.as_deref());
+                        let repeat = event.repeat || self.key_held;
+                        self.mod_screen_key(key, event.text.as_deref(), repeat);
                     }
                     // key.smoothCamera toggles the cinematic camera.
                     if self.screen == Screen::Playing
@@ -11876,6 +11892,7 @@ impl<'a> Game<'a> {
             },
             keys: HashSet::new(),
             physical_keys: HashSet::new(),
+            key_held: false,
             left: false,
             right: false,
             cursor: (0.0, 0.0),

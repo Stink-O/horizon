@@ -302,7 +302,7 @@ impl Game<'_> {
                 }
                 // A mod's screen hears the key by name (`type` gives it text).
                 if action != "up" {
-                    self.mod_screen_key(physical, None);
+                    self.mod_screen_key(physical, None, action == "repeat");
                 }
                 // Text screens consume raw presses; releases follow key binds.
                 let typing = matches!(self.screen, Screen::Chat | Screen::Options);

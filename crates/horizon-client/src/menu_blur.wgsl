@@ -1,5 +1,8 @@
 // Vanilla's post/box_blur.fsh: one direction of a box blur of 2·Radius + 1
-// pixels, reading two pixels per linear sample.
+// pixels, reading two pixels per linear sample. A radius between whole pixels
+// (a mod's backdrop easing in or out; the menus' own is whole) is the box of
+// the whole pixels below it with the next pixel each side at the fraction's
+// weight, so the blur grows and shrinks without a step.
 struct Blur {
     // InSize (pixels), BlurDir.
     size_dir: vec4<f32>,
@@ -22,11 +25,17 @@ struct Out {
 }
 @fragment fn fs_main(in: Out) -> @location(0) vec4<f32> {
     let step = blur.size_dir.zw / blur.size_dir.xy;
-    let radius = round(blur.radius.x);
+    let radius = floor(max(blur.radius.x, 0.0) + 0.0001);
+    let part = clamp(blur.radius.x - radius, 0.0, 1.0);
     var blurred = vec4(0.0);
     for (var a = -radius + 0.5; a <= radius; a += 2.0) {
         blurred += textureSampleLevel(src, samp, in.uv + step * a, 0.0);
     }
     blurred += textureSampleLevel(src, samp, in.uv + step * radius, 0.0) / 2.0;
-    return blurred / (radius + 0.5);
+    if part > 0.0 {
+        let edge = step * (radius + 1.0);
+        blurred += (textureSampleLevel(src, samp, in.uv + edge, 0.0)
+            + textureSampleLevel(src, samp, in.uv - edge, 0.0)) * (part / 2.0);
+    }
+    return blurred / (radius + 0.5 + part);
 }

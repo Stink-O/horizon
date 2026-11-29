@@ -232,6 +232,81 @@ fn an_overlay_is_kept_until_replaced() {
     assert_eq!(mods.overlays().count(), 0);
 }
 
+/// A mod's own keybinds pressed on its screen (`input.poll-screen-keys`): kept only for an open screen, taken once,
+/// dropped as the screen closes (by the player or by the mod).
+#[test]
+fn a_screens_own_keys_reach_only_an_open_screen() {
+    let mut mods = load("horizon_mods_test_guest.hmod");
+    let id = "test_guest";
+    let keys = |mods: &mut Mods| {
+        mods.drain();
+        mods.command("keys");
+        mods.drain().into_iter().find_map(|o| match o {
+            Output::Chat { text, .. } => Some(text),
+            _ => None,
+        })
+    };
+    mods.push_screen_key(id, "lost");
+    assert_eq!(keys(&mut mods).as_deref(), Some(""));
+    mods.command("screen");
+    mods.push_screen_key(id, "wheel");
+    mods.push_screen_key(id, "other");
+    assert_eq!(keys(&mut mods).as_deref(), Some("wheel, other"));
+    assert_eq!(keys(&mut mods).as_deref(), Some(""));
+    mods.push_screen_key(id, "wheel");
+    mods.screen_closed(id);
+    assert_eq!(keys(&mut mods).as_deref(), Some(""));
+    // The mod closing its own screen drops them too.
+    mods.command("screen");
+    mods.push_screen_key(id, "wheel");
+    mods.command("close");
+    mods.command("paint");
+    mods.push_screen_key(id, "other");
+    assert_eq!(keys(&mut mods).as_deref(), Some("other"));
+}
+
+/// `ui.linger`: a closed screen's leaving over the game needs no screen, and ends by itself: dropped once the mod has
+/// not given it for `LINGER_SECS` of frames (a mod that gives it every frame keeps it through any frame, however
+/// long), by an empty one, as the mod's screen opens, and with a mod that stops.
+#[test]
+fn a_lingering_screen_ends_by_itself() {
+    let mut mods = load("horizon_mods_test_guest.hmod");
+    let id = "test_guest";
+    let lingers = |mods: &Mods| -> Vec<(String, usize, f32, f32)> {
+        mods.lingers().map(|(id, s, blur, dim)| (id.to_string(), s.len(), blur, dim)).collect()
+    };
+    let one = vec![(id.to_string(), 2, 0.5, 0.25)];
+    assert!(lingers(&mods).is_empty());
+    mods.drain();
+    mods.command("linger");
+    assert_eq!(lingers(&mods), one);
+    assert!(!mods.drain().iter().any(|o| matches!(o, Output::Screen { .. })), "no screen opens for it");
+    // Not given again: it lasts a quarter of a second of frames, no longer.
+    mods.frame(0.1);
+    mods.frame(0.1);
+    assert_eq!(lingers(&mods), one);
+    mods.frame(0.1);
+    assert!(lingers(&mods).is_empty(), "left up by a mod that stopped giving it");
+    // Given every frame: kept, through a frame longer than that too.
+    mods.command("linger hold");
+    for seconds in [0.016, 1.0, 0.3, f32::NAN, 0.016] {
+        mods.frame(seconds);
+        assert_eq!(lingers(&mods), one);
+    }
+    mods.command("linger off");
+    assert!(lingers(&mods).is_empty(), "an empty one removes it");
+    // The mod's screen opening drops it at once.
+    mods.command("linger");
+    mods.command("screen");
+    assert!(lingers(&mods).is_empty(), "left under the open screen");
+    mods.screen_closed(id);
+    // So does the mod stopping: nothing is left over the game.
+    mods.command("linger hold");
+    assert_eq!(lingers(&mods), one);
+    mods.command("panic");
+    assert!(lingers(&mods).is_empty(), "left up by a mod that stopped");
+}
+
 #[test]
 fn scrolling_reaches_only_an_open_screen() {
     let mut mods = load("horizon_mods_test_guest.hmod");

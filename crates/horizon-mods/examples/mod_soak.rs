@@ -12,7 +12,9 @@
 //! a read of any other column answers nothing for it. Now and then the next strike is at a fresh spot far away, with
 //! the player near it or some hundreds of blocks off, so a strike's reads come back mostly unloaded at first.
 //! Between strikes the mod's screen is opened now and then (`/orbital wheel`; `SOAK_UI=0` leaves it shut), its scroll
-//! wheel turned and its frames painted, with the GUI's metrics and font given as the game gives them (API 14).
+//! wheel turned and its frames painted, with the GUI's metrics and font given as the game gives them (API 14). It is
+//! closed as Escape closes it or, one time in three, by the mod's own key pressed on it (`input.poll-screen-keys`,
+//! the bind named `wheel`), and its leaving over the game (`ui.linger`) is played out and counted with its shapes.
 //! The post pass and the world warp it gives are taken as built `SOAK_BUILD` ticks (default 20) after they are first
 //! asked for, so `render.post-ready` and `render.warp-ready` answer false a while and then true, as the game's
 //! threads make them (API 14). The designator is pressed once the pass is built, as a player waits for a loading
@@ -391,6 +393,11 @@ struct Soak {
     ui_rng: Rng,
     ui: bool,
     shapes: usize,
+    /// How many times the screen was closed by the mod's own key pressed on it, how many of those the mod closed
+    /// it for, and the most shapes of its leaving that lingered over the game (`ui.linger`).
+    key_presses: u32,
+    key_closes: u32,
+    lingered: usize,
 }
 
 const DESIGNATOR: &str = "orbital:laser_designator";
@@ -587,7 +594,7 @@ impl Soak {
         self.mods.set_render_built(ready(self.asked.0), ready(self.asked.1));
     }
     /// The mod's screen opened (`/orbital wheel`), its wheel turned for a second or two and its frames painted, then
-    /// closed as Escape closes it.
+    /// closed as Escape closes it, or by the mod's own key pressed on it, and its leaving over the game played out.
     fn wheel(&mut self) {
         self.command("orbital wheel");
         for _ in 0..20 + self.ui_rng.below(40) {
@@ -600,8 +607,25 @@ impl Soak {
             let over: usize = self.mods.overlays().map(|(_, s)| s.len()).sum();
             self.shapes = self.shapes.max(drawn + over);
         }
+        let by_key = self.mods.screen("orbital").is_some() && self.ui_rng.below(3) == 0;
+        if by_key {
+            self.key_presses += 1;
+            self.mods.push_screen_key("orbital", "wheel");
+        } else {
+            self.mods.screen_closed("orbital");
+        }
+        for k in 0..16 {
+            self.step();
+            if by_key && k == 0 && self.mods.screen("orbital").is_none() {
+                self.key_closes += 1;
+            }
+            let lingers: usize = self.mods.lingers().map(|(_, s, ..)| s.len()).sum();
+            let over: usize = self.mods.overlays().map(|(_, s)| s.len()).sum();
+            self.lingered = self.lingered.max(lingers);
+            self.shapes = self.shapes.max(lingers + over);
+        }
+        // (a mod that never took its key: closed for it, so the strikes go on)
         self.mods.screen_closed("orbital");
-        self.step();
     }
     fn command(&mut self, c: &str) {
         self.mods.command(c);
@@ -736,6 +760,9 @@ fn main() {
         ui_rng: Rng(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1),
         ui: std::env::var("SOAK_UI").map_or(true, |v| v != "0"),
         shapes: 0,
+        key_presses: 0,
+        key_closes: 0,
+        lingered: 0,
         build_ticks: std::env::var("SOAK_BUILD").ok().and_then(|s| s.parse().ok()).unwrap_or(20),
         asked: (None, None),
     };
@@ -865,6 +892,10 @@ fn main() {
     println!(
         "{} strikes, {} stopped part way, {} ticks; the screen drew at most {} shapes",
         s.strikes, s.stops, s.tick, s.shapes
+    );
+    println!(
+        "the screen's own key closed it {} of {} times; its leaving lingered over the game with at most {} shapes",
+        s.key_closes, s.key_presses, s.lingered
     );
     let mut bad = s.stopped.is_some() || !s.over.is_empty();
     for o in s.over.iter().take(20) {
