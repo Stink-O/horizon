@@ -92,6 +92,9 @@ const SURFACE_KEPT: usize = 256;
 pub const COLUMNS_MAX: usize = 1 << 16;
 pub const COLUMN_BLOCKS: u32 = 64;
 pub const COLUMNS_BLOCKS_MAX: usize = 1 << 20;
+/// `world.read-column-states`: the blocks it may ask to be named with their properties, and the longest of them.
+pub const COLUMN_STATES: usize = 256;
+const COLUMN_STATE_CHARS: usize = 256;
 const COLUMNS_KEPT: usize = 16;
 /// `atlas.block-sprites` and `atlas.texture-sprites`: the names one call may ask about (the rest are none), and the
 /// longest name looked up.
@@ -157,7 +160,8 @@ pub enum Output {
     },
     /// `world.read-columns`: the blocks of `columns` round their heights on `heightmap` (`below` under, `above` from
     /// it up) to read, in order with the commands and the edits, and give back to mod `id` with
-    /// [`Mods::push_columns`] (with `tag`).
+    /// [`Mods::push_columns`] (with `tag`). `states` (`world.read-column-states`; empty for `read-columns`): the
+    /// blocks to name with their properties, each as `fill ... replace` takes a block.
     Columns {
         id: String,
         tag: u32,
@@ -165,6 +169,7 @@ pub enum Output {
         heightmap: Heightmap,
         below: u32,
         above: u32,
+        states: Vec<String>,
     },
     /// `input.register-key`: the game lists the mods' keybinds again.
     Keys,
@@ -1750,6 +1755,17 @@ impl world::Host for State {
         below: u32,
         above: u32,
     ) {
+        self.read_column_states(tag, columns, heightmap, below, above, Vec::new());
+    }
+    fn read_column_states(
+        &mut self,
+        tag: u32,
+        columns: Vec<(i32, i32)>,
+        heightmap: Heightmap,
+        below: u32,
+        above: u32,
+        states: Vec<String>,
+    ) {
         let per = u64::from(below) + u64::from(above);
         if columns.len() > COLUMNS_MAX
             || per > u64::from(COLUMN_BLOCKS)
@@ -1762,6 +1778,14 @@ impl world::Host for State {
             );
             return;
         }
+        if states.len() > COLUMN_STATES || states.iter().any(|s| s.len() > COLUMN_STATE_CHARS) {
+            log::warn!(
+                "[mod {}] read-column-states over {COLUMN_STATES} blocks to name with their properties, or one \
+                 over {COLUMN_STATE_CHARS} characters; left out",
+                self.id
+            );
+            return;
+        }
         let id = self.id.clone();
         self.out.push(Output::Columns {
             id,
@@ -1770,6 +1794,7 @@ impl world::Host for State {
             heightmap,
             below,
             above,
+            states,
         });
     }
     fn poll_columns(&mut self) -> Vec<ColumnBlocks> {

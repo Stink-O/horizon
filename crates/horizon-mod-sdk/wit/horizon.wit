@@ -676,6 +676,16 @@ interface %world {
     /// query with more is left out (logged). On a remote server every
     /// column is none, answered at once.
     read-columns: func(tag: u32, columns: list<tuple<s32, s32>>, heightmap: heightmap, below: u32, above: u32);
+    /// As `read-columns`, answered through `poll-columns` the same way, but
+    /// a block that matches any of `states` (each as `fill ... replace`
+    /// takes it: `minecraft:iron_bars`, `#minecraft:stairs`) is named with
+    /// its properties, as commands write them
+    /// (`minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]`),
+    /// so `edit-blocks` can set it down elsewhere as it was. Every other
+    /// block is named as `read-columns` names it. At most 256 of them, each
+    /// at most 256 characters; a query with more is left out (logged), and
+    /// one that does not read as a block is passed over (logged).
+    read-column-states: func(tag: u32, columns: list<tuple<s32, s32>>, heightmap: heightmap, below: u32, above: u32, states: list<string>);
     /// The answers to `read-columns` queries that came back since the last
     /// call, oldest first.
     poll-columns: func() -> list<column-blocks>;

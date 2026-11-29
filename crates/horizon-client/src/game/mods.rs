@@ -782,8 +782,9 @@ impl Game<'_> {
                     heightmap,
                     below,
                     above,
+                    states,
                 } => {
-                    self.run_mod_columns(id, tag, columns, heightmap, (below, above));
+                    self.run_mod_columns(id, tag, columns, heightmap, (below, above), states);
                     continue;
                 }
                 Output::Sound {
@@ -1220,6 +1221,7 @@ impl Game<'_> {
         columns: Vec<(i32, i32)>,
         heightmap: horizon_mods::Heightmap,
         span: (u32, u32),
+        states: Vec<String>,
     ) {
         let answers = self.mods.columns.clone();
         let answer = move |mut blocks: horizon_mods::ColumnBlocks| {
@@ -1230,7 +1232,8 @@ impl Game<'_> {
         };
         if let Some(server) = &self.integrated {
             server.execute(move |g| {
-                let blocks = g.in_owner_level(|g| g.read_columns_timed(&columns, heightmap, span));
+                let blocks =
+                    g.in_owner_level(|g| g.read_columns_timed(&columns, heightmap, span, &states));
                 answer(blocks);
             });
             return;
@@ -1245,7 +1248,7 @@ impl Game<'_> {
             });
             return;
         }
-        answer(self.read_columns_timed(&columns, heightmap, span));
+        answer(self.read_columns_timed(&columns, heightmap, span, &states));
     }
     /// A mod's column read, its time logged with `HORIZON_SPIKES` as an edit's is.
     pub(super) fn read_columns_timed(
@@ -1253,10 +1256,11 @@ impl Game<'_> {
         columns: &[(i32, i32)],
         heightmap: horizon_mods::Heightmap,
         (below, above): (u32, u32),
+        states: &[String],
     ) -> horizon_mods::ColumnBlocks {
         let started = std::time::Instant::now();
         let out = horizon_client::spans::time("mod_read_columns", || {
-            self.read_columns(columns, heightmap, below, above)
+            self.read_columns(columns, heightmap, below, above, states)
         });
         let ms = started.elapsed().as_secs_f32() * 1000.0;
         if self.options.spikes.is_some_and(|threshold| ms > threshold) {

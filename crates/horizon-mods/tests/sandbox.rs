@@ -435,6 +435,7 @@ fn columns_are_asked_answered_and_capped() {
             heightmap: Heightmap::MotionBlockingNoLeaves,
             below: 1,
             above: 2,
+            states: Vec::new(),
         }]
     );
     // Nothing comes back until the game answers; then the answer, once, its blocks indexing its names.

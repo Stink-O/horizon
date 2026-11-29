@@ -139,14 +139,32 @@ impl Game<'_> {
 
     /// `world.read-columns`: each column's height on `h` (none where its chunk is not loaded) and its blocks from `below`
     /// under it to `above` - 1 over it, bottom first (air outside the world's height and where it is not loaded), the
-    /// blocks as indices into the names seen (the tag is the caller's).
+    /// blocks as indices into the names seen (the tag is the caller's). A block that matches one of `states`
+    /// (`world.read-column-states`: each read as `fill ... replace` reads a block; one that does not read is passed
+    /// over) is named with its properties, as commands write them.
     pub(super) fn read_columns(
         &self,
         columns: &[(i32, i32)],
         h: Heightmap,
         below: u32,
         above: u32,
+        states: &[String],
     ) -> horizon_mods::ColumnBlocks {
+        let whole: Vec<BlockInput> = states
+            .iter()
+            .filter_map(|name| {
+                let mut reader = Reader::new(name);
+                match block::parse(&mut reader, &self.ui.registries, true) {
+                    Ok(b) if !reader.can_read() => Some(b),
+                    _ => {
+                        log::warn!("a mod's read-column-states: {name:?} does not read as a block; passed over");
+                        None
+                    }
+                }
+            })
+            .collect();
+        let registry = self.pack.assets.registry;
+        let tags = &self.res.items().block_tags;
         let bases = self.surface_heights(columns, h);
         let per = (below + above) as usize;
         let mut blocks = Vec::with_capacity(columns.len() * per);
@@ -156,12 +174,19 @@ impl Game<'_> {
         let facts = self.res.facts();
         let mut index = |s: BlockStateId| -> u16 {
             *seen.entry(s.0).or_insert_with(|| {
-                let name = &facts.get(s).name;
+                let name = if whole
+                    .iter()
+                    .any(|b| super::commands::block_input_matches(registry, tags, b, s))
+                {
+                    self.state_string(s)
+                } else {
+                    facts.get(s).name.to_string()
+                };
                 let i = palette
                     .iter()
-                    .position(|n| **n == **name)
+                    .position(|n| *n == name)
                     .unwrap_or_else(|| {
-                        palette.push(name.to_string());
+                        palette.push(name);
                         palette.len() - 1
                     });
                 i as u16
