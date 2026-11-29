@@ -15,7 +15,8 @@
 //! wheel turned and its frames painted, with the GUI's metrics and font given as the game gives them (API 14).
 //! The post pass and the world warp it gives are taken as built `SOAK_BUILD` ticks (default 20) after they are first
 //! asked for, so `render.post-ready` and `render.warp-ready` answer false a while and then true, as the game's
-//! threads make them (API 14).
+//! threads make them (API 14). The designator is pressed once the pass is built, as a player waits for a loading
+//! note; one fire in four it is pressed at once first.
 //! Prints each hook's worst call; exits 1 if the mod stopped, or any call used over `SOAK_MAX` (percent, default 50)
 //! of its fuel.
 //! Copy the mod somewhere first: its `storage` is kept beside it.
@@ -604,7 +605,27 @@ impl Soak {
         self.mods.command(c);
         self.after("command", 100_000_000);
     }
+    /// A strike fired with the designator. As a player does, the press waits for a pass still being built (the mod's
+    /// loading note: `render.post-ready`), a little longer than the build takes at most; one fire in four is pressed
+    /// at once first, held through, as an impatient player's is (a mod that holds its strike back fires nothing then).
     fn fire(&mut self) {
+        if self.ui_rng.below(4) == 0 && !self.pass_built() {
+            self.press();
+        }
+        let mut waited = 0;
+        while !self.pass_built() && waited < self.build_ticks + 10 && self.stopped.is_none() {
+            self.step();
+            waited += 1;
+        }
+        self.press();
+        self.strikes += 1;
+    }
+    /// Whether the pass the mod last gave is built by now (none given: nothing to wait for).
+    fn pass_built(&self) -> bool {
+        self.asked.0.is_none_or(|(_, at)| self.tick >= at + self.build_ticks)
+    }
+    /// The designator pressed, held for the charge and let go.
+    fn press(&mut self) {
         let item = HeldItem {
             id: DESIGNATOR.into(),
             count: 1,
@@ -625,7 +646,6 @@ impl Soak {
         }
         self.mods
             .push_event("orbital", InputEvent::UseStop(ItemUse { item, ticks: 16 }));
-        self.strikes += 1;
     }
     fn run(&mut self, ticks: u32) {
         for _ in 0..ticks {
