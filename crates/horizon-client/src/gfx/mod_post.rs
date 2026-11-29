@@ -11,17 +11,24 @@
 //! The source is built when its version is new, on a thread of its own (`Passes`): naga and then the driver take from
 //! a tenth of a second to a minute and more for a big pass with nothing in the driver's cache, and no frame waits for
 //! them (but on macOS, where a mod has to see a compiler crash fall inside the frame that asked for the pass). Until a
-//! pass is ready the frame is drawn without it, or with a ready pass of the same kind (see below); a pass asked for
-//! while another is being built is built beside it, and whatever is built is kept (the 32 last asked for), so going
-//! back to one costs nothing. The two pipelines of a half-size stage are built at once, on two threads.
+//! pass is ready the frame is drawn without it, or with a ready pass of the same kind (see below). What is built is
+//! kept (the `KEPT` last asked for), so going back to one costs nothing. The two pipelines of a half-size stage are
+//! built at once, on two threads.
+//!
+//! One pass is built at a time (`BUILDS`): the driver's work on a big pass with nothing in its cache takes gigabytes
+//! of the game's memory while it lasts, and a build can't be stopped part way. So the newest pass asked for wins: one
+//! asked for while another is being built waits for that build to end (what it made is then let go: nobody asked for
+//! it any more), and one that waited and was never started is forgotten when a newer one comes. Passes handed over one
+//! after another never pile up builds.
 //!
 //! Two sources of which one is the other with more after it are taken for one pass at two qualities: a mod that
 //! leaves the half-size stage off the end of its source for full quality gives exactly that. While one of the two is
 //! being built (or was refused) the other, if it is ready, is drawn in its place, since the parameters mean the same
-//! to both; no other pass ever stands in, since another pass would read them as its own. And once a pass with a
-//! half-size stage is ready, its `fs_main` is built too, behind everything else (`Ahead`): that is the pipeline of the
-//! same source without the stage, so a switch to it costs only naga's check of it. `HORIZON_MOD_POST_AHEAD=0` turns
-//! that off.
+//! to both; no other pass ever stands in, since another pass would read them as its own. With
+//! `HORIZON_MOD_POST_AHEAD=1`, once a pass with a half-size stage is ready its `fs_main` is built too, behind
+//! everything else (`Ahead`): that is the pipeline of the same source without the stage, so a switch to it costs only
+//! naga's check of it. It is off unless asked for: it is a second build of the driver's, as heavy as the first, for a
+//! quality the player may never pick, and the other quality stands in meanwhile anyway.
 //!
 //! One that does not validate is logged and skipped until the mod gives a new one. One the driver fails to build
 //! (wgpu's internal and out-of-memory errors: on Metal, its shader compiler service dropping the connection on a large
@@ -163,10 +170,13 @@ struct Key {
     history: bool,
 }
 
-/// How many passes are kept (the least lately asked for goes first), and how many builds may be under way at once
-/// (one asked for while these are waits for room).
-const KEPT: usize = 32;
-const BUILDS: usize = 4;
+/// How many passes are kept (the least lately asked for goes first): each holds its pipelines in the driver, so a
+/// mod with dozens of big passes does not keep them all for the whole session; the driver's own cache makes one let
+/// go of quick to build again.
+const KEPT: usize = 12;
+/// How many builds may be under way at once (one asked for meanwhile waits for room): one. The driver's work on a big
+/// pass with nothing in its cache takes gigabytes of memory while it lasts; two at once take twice that.
+const BUILDS: usize = 1;
 
 /// What a build's thread sends back: the pipelines or why there are none, how long it took, and on what.
 struct Done<P> {
@@ -296,15 +306,16 @@ impl<P: Clone> Passes<P> {
         self.abandon_all_but(key);
     }
 
-    /// The newest pass asked for wins: of the others not of its kind, those not started yet are forgotten and those
-    /// being built are let go of as they land (`abandoned`), so passes handed over one after another never pile up
-    /// builds, and none waits behind one nobody wants any more. Passes already built stay kept (`KEPT`).
+    /// The newest pass asked for wins: the others not started yet are forgotten, and those being built that are not
+    /// of its kind are let go of as they land (`abandoned`; one of its kind is kept: it stands in for this one). So
+    /// passes handed over one after another never pile up builds, and none is built that nobody wants any more.
+    /// Passes already built stay kept (`KEPT`).
     fn abandon_all_but(&mut self, key: Key) {
         let like = self.entry(key).map(|e| e.like.clone()).unwrap_or_default();
         let gone: Vec<Key> = self
             .entries
             .iter()
-            .filter(|e| e.key != key && !like.contains(&e.key))
+            .filter(|e| e.key != key)
             .filter(|e| matches!(e.state, State::Waiting | State::Borrowing { .. }))
             .map(|e| e.key)
             .collect();
@@ -333,9 +344,16 @@ impl<P: Clone> Passes<P> {
     }
 
     /// Whether `key`'s build is over: built, refused, or failed in the driver (tried again later, drawn if that
-    /// works). What `render.post-ready` answers: a mod waiting on it never waits for a pass that will not come.
+    /// works).
     fn settled(&self, key: Key) -> bool {
         self.entry(key).is_some_and(|e| matches!(e.state, State::Ready(_) | State::Refused | State::Failed { .. }))
+    }
+
+    /// What `render.post-ready` answers for `key`: a frame given it is drawn with it by now (the pass itself, or the
+    /// same pass at its other quality standing in while it is built), or never will be (refused, failed in the
+    /// driver). A mod waiting on it never waits for a pass that will not come, nor for one whose stand-in draws.
+    fn answered(&self, key: Key) -> bool {
+        self.settled(key) || self.drawn(key).is_some()
     }
 
     fn building(&self) -> usize {
@@ -611,7 +629,7 @@ pub struct ModPost {
     passes: Passes<Pass>,
     /// Builds still to fail as the driver would (`HORIZON_DEBUG_MOD_POST_FAIL`).
     fail_builds: u32,
-    /// Whether a pass with a half-size stage has its `fs_main` built ahead (`HORIZON_MOD_POST_AHEAD=0`: not).
+    /// Whether a pass with a half-size stage has its `fs_main` built ahead (`HORIZON_MOD_POST_AHEAD=1`; else not).
     ahead: bool,
     output: Option<Output>,
     started: std::time::Instant,
@@ -753,7 +771,7 @@ impl ModPost {
                 .ok()
                 .and_then(|n| n.trim().parse().ok())
                 .unwrap_or(0),
-            ahead: std::env::var("HORIZON_MOD_POST_AHEAD").map_or(true, |v| v.trim() != "0"),
+            ahead: ahead_asked(std::env::var("HORIZON_MOD_POST_AHEAD").ok().as_deref()),
             output: None,
             started: std::time::Instant::now(),
             frames: 0,
@@ -806,9 +824,10 @@ impl ModPost {
         self.passes.get(key).is_some()
     }
 
-    /// Whether `version`'s build is over, whatever came of it (`Passes::settled`): what `render.post-ready` answers.
+    /// What `render.post-ready` answers for `version` (`Passes::answered`): a frame given it is drawn with it or
+    /// with its other quality, or its build failed.
     pub fn settled(&self, version: u64, atlas: bool, history: bool) -> bool {
-        self.passes.settled(Key {
+        self.passes.answered(Key {
             version,
             atlas,
             history,
@@ -1218,6 +1237,12 @@ impl ModPost {
     }
 }
 
+/// Whether `HORIZON_MOD_POST_AHEAD` asks for the `fs_main` of a pass with a half-size stage to be built ahead: only
+/// when it says so (1), since that is a second heavy build of the driver's for every such pass.
+fn ahead_asked(var: Option<&str>) -> bool {
+    var.is_some_and(|v| v.trim() == "1")
+}
+
 fn target(format: wgpu::TextureFormat) -> Option<wgpu::ColorTargetState> {
     Some(wgpu::ColorTargetState {
         format,
@@ -1601,8 +1626,9 @@ mod tests {
         assert_eq!(passes.next(key(4), t3 + RETRY_AFTER[0], never), Some((1, None)));
     }
 
-    /// No frame waits for a build: a pass being built is not drawn, one asked for meanwhile is built beside it and
-    /// drawn as soon as it is ready, and what was asked for before is kept when its build ends.
+    /// No frame waits for a build, and one pass is built at a time: a pass being built is not drawn, one asked for
+    /// meanwhile waits for that build to end (which is then let go) and is built next, and one that waited and never
+    /// started is forgotten when a newer one is asked for.
     #[test]
     fn a_pass_being_built_is_not_drawn_and_the_newest_asked_for_wins() {
         let now = Instant::now();
@@ -1613,33 +1639,45 @@ mod tests {
         passes.started(key(1), first_done, 0);
         passes.poll(now, None);
         assert!(passes.drawn(key(1)).is_none(), "still being built");
-        assert!(!passes.settled(key(1)), "post-ready: not yet");
-        // a newer pass handed over: built at once beside the first, which is let go of as it lands
+        assert!(!passes.answered(key(1)), "post-ready: not yet");
+        // a newer pass handed over: it waits for the build under way, which can't be stopped and is let go as it lands
         passes.want(key(2), "fn b", never);
-        assert!(passes.next(key(2), now, never).is_some());
-        passes.started(key(2), sent(Ok(2)), 0);
-        passes.poll(now, None);
-        assert_eq!(passes.drawn(key(2)), Some(key(2)));
-        assert!(passes.settled(key(2)));
-        assert!(passes.drawn(key(1)).is_none(), "another pass never stands in");
+        assert!(passes.next(key(2), now, never).is_none(), "one build at a time");
+        assert!(passes.entry(key(1)).unwrap().abandoned);
+        assert_eq!(passes.building(), 1);
+        // a third, before the second ever started: the second is forgotten, never built
+        passes.want(key(3), "fn c", never);
+        assert!(passes.entry(key(2)).is_none(), "one never started is forgotten once a newer one is asked for");
+        assert!(passes.next(key(3), now, never).is_none());
+        assert_eq!(passes.idle_due(now, never), None);
         first.send(done(Ok(1))).unwrap();
         passes.poll(now, None);
         assert!(passes.entry(key(1)).is_none(), "an abandoned build is dropped when it lands");
-        // asked for again it is built again (the driver's cache has it by then)
+        assert!(!passes.answered(key(1)));
+        // ... and the newest starts, even if no frame asks for it again (a mod has a pass built by giving it for a frame)
+        assert_eq!(passes.idle_due(now, never), Some(key(3)));
+        assert!(passes.next(key(3), now, never).is_some());
+        passes.started(key(3), sent(Ok(3)), 0);
+        passes.poll(now, None);
+        assert_eq!(passes.drawn(key(3)), Some(key(3)));
+        assert!(passes.answered(key(3)));
+        assert!(passes.drawn(key(1)).is_none(), "another pass never stands in");
+        // asked for again the first is built again (the driver's cache has it by then)
         passes.want(key(1), "fn a", never);
         assert!(passes.next(key(1), now, never).is_some());
         passes.started(key(1), sent(Ok(1)), 0);
         passes.poll(now, None);
         assert_eq!(passes.drawn(key(1)), Some(key(1)));
         // a pass built and then left stays kept: going back to it costs nothing
-        passes.want(key(2), "fn b", never);
-        assert!(passes.next(key(2), now, never).is_none());
-        assert_eq!(passes.drawn(key(2)), Some(key(2)));
+        passes.want(key(3), "fn c", never);
+        assert!(passes.next(key(3), now, never).is_none());
+        assert_eq!(passes.drawn(key(3)), Some(key(3)));
+        assert!(passes.answered(key(3)));
         // asked for again while its abandoned build is still under way: that build is taken back, not doubled
         let (again, again_done) = mpsc::channel();
         passes.want(key(4), "fn d", never);
         passes.started(key(4), again_done, 0);
-        passes.want(key(2), "fn b", never);
+        passes.want(key(3), "fn c", never);
         assert!(passes.entry(key(4)).unwrap().abandoned);
         passes.want(key(4), "fn d", never);
         assert!(!passes.entry(key(4)).unwrap().abandoned);
@@ -1647,41 +1685,71 @@ mod tests {
         again.send(done(Ok(4))).unwrap();
         passes.poll(now, None);
         assert_eq!(passes.drawn(key(4)), Some(key(4)));
-        // one refused leaves the others as they were, and is settled: a mod waiting on it stops waiting
-        passes.want(key(3), "fn c", never);
-        passes.started(key(3), sent(Err(Failure::Invalid("broken".into()))), 0);
+        // one refused leaves the others as they were, and is answered: a mod waiting on it stops waiting
+        passes.want(key(5), "fn e", never);
+        passes.started(key(5), sent(Err(Failure::Invalid("broken".into()))), 0);
         passes.poll(now, None);
-        assert!(passes.drawn(key(3)).is_none());
-        assert!(passes.settled(key(3)));
-        assert_eq!((passes.get(key(1)), passes.get(key(2))), (Some(&1), Some(&2)));
-        // passes handed over one after another: no more than BUILDS threads, and none of the abandoned ones' waits
-        let mut held = Vec::new();
-        for v in 10..10 + BUILDS as u64 {
-            let (send, finished) = mpsc::channel();
-            passes.want(key(v), &format!("fn p{v}"), never);
-            assert!(passes.next(key(v), now, never).is_some());
-            passes.started(key(v), finished, 0);
-            held.push(send);
-        }
-        passes.want(key(98), "fn skipped", never);
-        assert!(passes.next(key(98), now, never).is_none(), "no room");
-        passes.want(key(99), "fn late", never);
-        assert!(passes.entry(key(98)).is_none(), "one never started is forgotten once a newer one is asked for");
-        assert!(passes.next(key(99), now, never).is_none(), "no room");
-        assert_eq!(passes.idle_due(now, never), None);
-        held.pop().unwrap().send(done(Ok(0))).unwrap();
+        assert!(passes.drawn(key(5)).is_none());
+        assert!(passes.answered(key(5)));
+        assert_eq!((passes.get(key(1)), passes.get(key(3))), (Some(&1), Some(&3)));
+        // so is one that failed in the driver (tried again later, drawn if that works)
+        passes.want(key(6), "fn f", never);
+        passes.started(key(6), sent(Err(Failure::Driver("lost".into()))), 0);
         passes.poll(now, None);
-        assert_eq!(passes.building(), BUILDS - 1);
-        assert!(passes.next(key(99), now, never).is_some());
-        // (and it is built then even if no frame asks for it again)
-        assert_eq!(passes.idle_due(now, never), Some(key(99)));
-        // the rest land and are dropped: nothing is held for them
-        for send in held {
-            send.send(done(Ok(0))).unwrap();
-        }
+        assert!(passes.answered(key(6)) && passes.drawn(key(6)).is_none());
+        // an abandoned build that fails is dropped as one that lands
+        let (fails, fails_done) = mpsc::channel();
+        passes.want(key(7), "fn g", never);
+        passes.started(key(7), fails_done, 0);
+        passes.want(key(1), "fn a", never);
+        fails.send(done(Err(Failure::Invalid("broken".into())))).unwrap();
         passes.poll(now, None);
+        assert!(passes.entry(key(7)).is_none());
         assert_eq!(passes.building(), 0);
-        assert!((10..10 + BUILDS as u64 - 1).all(|v| passes.entry(key(v)).is_none()));
+    }
+
+    /// Passes handed over one after another, each before the last is built (a player going through a wheel of lasers):
+    /// never more than `BUILDS` builds under way, nothing waiting but the newest, and what the abandoned builds made
+    /// is not held.
+    #[test]
+    fn passes_handed_over_one_after_another_never_pile_up_builds() {
+        let now = Instant::now();
+        let mut passes = Passes::<u8>::new();
+        let mut under_way: Vec<mpsc::Sender<Done<u8>>> = Vec::new();
+        let mut started = 0;
+        for v in 0..40u64 {
+            passes.want(key(v), &format!("fn p{v}"), never);
+            if passes.next(key(v), now, never).is_some() {
+                let (send, finished) = mpsc::channel();
+                passes.started(key(v), finished, 0);
+                under_way.push(send);
+                started += 1;
+            }
+            assert!(passes.building() <= BUILDS);
+            let waiting = passes.entries.iter().filter(|e| matches!(e.state, State::Waiting)).count();
+            assert!(waiting <= 1, "{waiting} waiting");
+            // (a build lands every tenth hand-over)
+            if v % 10 == 9 {
+                under_way.remove(0).send(done(Ok(0))).unwrap();
+                passes.poll(now, None);
+            }
+        }
+        assert!(started <= 5, "{started} builds for 40 passes handed over");
+        for send in under_way {
+            let _ = send.send(done(Ok(0)));
+        }
+        passes.poll(now, None);
+        // only the last asked for is still wanted
+        assert!(passes.entries.iter().all(|e| e.key == key(39)), "{} entries", passes.entries.len());
+    }
+
+    #[test]
+    fn building_ahead_is_only_on_when_asked_for() {
+        assert!(!ahead_asked(None));
+        assert!(!ahead_asked(Some("0")));
+        assert!(!ahead_asked(Some("")));
+        assert!(ahead_asked(Some("1")));
+        assert!(ahead_asked(Some(" 1\n")));
     }
 
     #[test]
@@ -1731,6 +1799,7 @@ mod tests {
         passes.want(key(2), full, lends);
         assert!(passes.next(key(2), now, lends).is_none());
         assert_eq!(passes.drawn(key(2)), Some(key(1)));
+        assert!(passes.answered(key(2)) && !passes.settled(key(2)), "post-ready: its other quality draws for it");
         ahead.send(done(Ok(7))).unwrap();
         passes.poll(now, None);
         // ... then takes it: its build is the check alone
@@ -1939,6 +2008,60 @@ mod tests {
         // and back at once
         assert!(frame(&mut post, 1, &fast));
         assert_eq!(post.drawing, Some(key(1)));
+    }
+
+    /// With a real device: passes handed over on frames one after another, each before the last is built, are built
+    /// one at a time and only the last is kept; swapped back and forth afterwards, the two kept are drawn at once and
+    /// nothing more is built; and a renderer dropped while a build is under way waits for nothing.
+    #[test]
+    fn passes_swapped_on_a_device_are_built_one_at_a_time_and_kept() {
+        let Some(device) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let mut post = ModPost::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+        post.fail_builds = 0;
+        let source = |v: u64| {
+            format!(
+                "@fragment fn fs_main(in: StageIn) -> @location(0) vec4<f32> {{\n    \
+                 return textureSampleLevel(scene_color, linear_sampler, in.uv, 0.0) * {v}.0;\n}}\n"
+            )
+        };
+        let frame = |post: &mut ModPost, v: u64| {
+            let started = Instant::now();
+            let there = post.prepare_at(&device, v, &source(v), false, false, false, started);
+            assert!(started.elapsed() < Duration::from_millis(100), "a frame waited {:?}", started.elapsed());
+            assert!(post.passes.building() <= BUILDS);
+            there
+        };
+        for v in 1..=6 {
+            frame(&mut post, v);
+        }
+        let mut frames = 0;
+        while !frame(&mut post, 6) {
+            frames += 1;
+            assert!(frames < 6000, "the last pass given was never built");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(post.settled(6, false, false));
+        // (what was handed over before it and abandoned is not held: at most the one whose build was under way)
+        assert!(post.passes.entries.len() <= 2, "{} entries", post.passes.entries.len());
+        while !frame(&mut post, 5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let held = post.passes.entries.len();
+        for round in 0..200 {
+            let v = 5 + round % 2;
+            assert!(frame(&mut post, v), "a kept pass is drawn at once");
+            assert_eq!(post.drawing, Some(key(v)));
+            assert_eq!(post.passes.building(), 0);
+        }
+        assert_eq!(post.passes.entries.len(), held);
+        // a build under way as the renderer goes (the game quit, the device lost): nothing waits for it
+        assert!(!frame(&mut post, 7));
+        let started = Instant::now();
+        drop(post);
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     /// `HORIZON_MOD_PASS=FILE cargo test --release -p horizon-client --lib the_pass_in_a_file -- --ignored --nocapture`:

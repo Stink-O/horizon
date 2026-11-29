@@ -184,20 +184,29 @@ A pass is built (naga, then the graphics driver: from a tenth of a second for a 
 very large one with nothing in the driver's cache) on a thread of its own, from the first frame that has it, and the
 game's frames go on meanwhile: until it is ready the world is drawn without it, and a strike or an effect that starts
 before then simply shows once it is ("a mod's post pass built in N ms" in the log). The build goes on after
-`clear-post`, so a mod can have a pass built ahead by giving it for a frame with its parameters all zero. The newest
-pass given wins: one given while another is being built is built at once beside it, and the other, which a build
-can't stop part way, is let go of as it lands ("no longer asked for: let go" in the log); one not started yet is not
-started at all. So handing passes over one after another never piles up builds (at most four at once). What is built
-and was drawn is kept (the 32 last given), so going back to one costs nothing. `render.post-ready()` says whether the
-build of the pass last given is over (API 14): true once it is built, and also once it failed (logged, and drawn
-without, as above), so a mod can keep a "loading" note up, or hold an effect back, until it answers true and never
-waits for a pass that will not come. Only on macOS does the frame that first has a pass wait for it, as before.
+`clear-post`, so a mod can have a pass built ahead by giving it for a frame with its parameters all zero.
+
+One pass is built at a time: the driver's work on a very large pass takes gigabytes of the game's memory while it
+lasts, and a build can't be stopped part way. The newest pass given wins. One given while another is being built
+waits for that build to end and is built next; what the other build made is let go as it lands ("no longer asked for:
+let go" in the log; the driver's own cache has it by then, so it is quick to build if it is given again), and a pass
+that waited and was never started is not built at all once a newer one is given. So handing passes over one after
+another never piles up builds. What is built and wanted is kept (the 12 last given), so going back to one costs
+nothing.
+
+`render.post-ready()` says whether a frame given the pass last given is drawn with it by now, or never will be (API
+14): true once it is built, true while its other quality stands in for it (below), and true once its build failed
+(logged, and drawn without, as above). So a mod can keep a "loading" note up, or hold an effect back, until it answers
+true, and never waits for a pass that will not come. It follows the frames by a frame, and it is false before any
+frame had the pass: keep giving the pass (with its parameters, zeros if nothing is to show) until it answers true.
+Only on macOS does the frame that first has a pass wait for it, as before.
 
 Two sources of which one is the other with more after it are taken for one pass at two qualities, which is what a mod
 gets by leaving the [half-size stage](#a-half-size-stage) off the end of its source for full quality. While one of
 the two is being built the other, if it is built, is drawn in its place (the parameters mean the same to both); no
-other pass ever stands in. And a pass with a half-size stage has its `fs_main` built too, behind everything else, so a
-later switch to the same source without the stage costs only naga's check of it.
+other pass ever stands in. With `HORIZON_MOD_POST_AHEAD=1` in the environment a pass with a half-size stage also has
+its `fs_main` built, behind everything else, so a later switch to the same source without the stage costs only naga's
+check of it; it is off by default, being a second build as heavy as the first for a quality that may never be picked.
 
 #### A half-size stage
 
